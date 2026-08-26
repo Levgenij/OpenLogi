@@ -37,6 +37,16 @@ pub(crate) fn grouped_catalog() -> Vec<(Category, Vec<Action>)> {
     sections
 }
 
+/// Whether the inspector's Keyboard shortcut row should appear for `query`.
+pub(crate) fn keyboard_shortcut_matches(query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    let localized = rust_i18n::t!("Keyboard shortcut").to_lowercase();
+    localized.contains(&query) || "keyboard shortcut".contains(&query)
+}
+
 /// Icon for a gesture-mode button's five-direction summary.
 pub(crate) const GESTURE_BUTTON_ICON: &str = "action-icons/move.svg";
 
@@ -233,4 +243,17 @@ pub(crate) fn editor_scroll_list(
         .max_h(px(EDITOR_LIST_MAX_H))
         .overflow_y_scroll()
         .children(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keyboard_shortcut_matches;
+
+    #[test]
+    fn keyboard_shortcut_row_matches_empty_and_label_substrings() {
+        assert!(keyboard_shortcut_matches(""));
+        assert!(keyboard_shortcut_matches("shortcut"));
+        assert!(keyboard_shortcut_matches("KEYBOARD"));
+        assert!(!keyboard_shortcut_matches("middle click"));
+    }
 }

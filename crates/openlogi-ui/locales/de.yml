@@ -434,6 +434,7 @@ _version: 1
 "Palette": "Farbpalette"
 "Book": "Buch"
 "Custom shortcut": "Benutzerdefinierter Kurzbefehl"
+"Keyboard shortcut": "Tastenkombination"
 "Shortcut, e.g. Cmd+Shift+P": "Tastenkürzel, z. B. Cmd+Shift+P"
 "Application, folder path, or URL": "Anwendung, Ordnerpfad oder URL"
 "Open application or folder": "Anwendung oder Ordner öffnen"

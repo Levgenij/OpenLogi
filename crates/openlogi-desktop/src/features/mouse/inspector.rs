@@ -12,12 +12,12 @@ use gpui_component::{
     Icon, IconName, Selectable as _, Sizable as _, button::Button, h_flex, input::InputState,
     scroll::ScrollableElement as _, v_flex,
 };
-use openlogi_core::binding::{Action, ButtonId, GestureDirection, default_binding};
+use openlogi_core::binding::{Action, ButtonId, GestureDirection, KeyCombo, default_binding};
 
 use super::hotspots::MouseControlId;
 use super::picker::{
     GESTURE_BUTTON_ICON, PickFn, action_icon_path, action_rows_matching, editor_section,
-    gesture_direction_icon,
+    gesture_direction_icon, keyboard_shortcut_matches,
 };
 use super::thumbwheel::ThumbwheelPreset;
 use super::view::MouseModelView;
@@ -28,11 +28,17 @@ use crate::ui::theme::{self, ACCENT_BLUE, Palette, Typography as _};
 
 pub(super) const INSPECTOR_W: f32 = 328.;
 
+/// Sentinel keys so the shortcut row keeps a stable `ElementId` that cannot
+/// collide with catalog indices (`0..catalog.len()`).
+const SHORTCUT_ROW_KEY: usize = usize::MAX;
+const SHORTCUT_ADD_KEY: usize = usize::MAX - 1;
+
 #[derive(Clone, Copy)]
 pub(super) struct BindingInspectorData<'a> {
     pub selected: Option<MouseControlId>,
     pub gesture_direction: Option<GestureDirection>,
     pub action_picker_open: bool,
+    pub shortcut_editor_open: bool,
     pub bindings: &'a BTreeMap<ButtonId, Action>,
     pub gesture_maps: &'a BTreeMap<ButtonId, BTreeMap<GestureDirection, Action>>,
     pub editing_app: Option<&'a str>,
@@ -43,12 +49,15 @@ pub(super) struct BindingInspectorData<'a> {
 struct ActionPickerContext<'a> {
     open: bool,
     search: &'a Entity<InputState>,
+    shortcut_input: &'a Entity<InputState>,
+    shortcut_editor_open: bool,
     view: &'a Entity<MouseModelView>,
 }
 
 pub(super) fn binding_inspector(
     data: BindingInspectorData<'_>,
     action_search: &Entity<InputState>,
+    shortcut_input: &Entity<InputState>,
     view: &Entity<MouseModelView>,
     cx: &Context<MouseModelView>,
 ) -> gpui::Div {
@@ -56,6 +65,8 @@ pub(super) fn binding_inspector(
     let picker = ActionPickerContext {
         open: data.action_picker_open,
         search: action_search,
+        shortcut_input,
+        shortcut_editor_open: data.shortcut_editor_open,
         view,
     };
     let body = match data.selected {
@@ -211,8 +222,8 @@ fn button_inspector(
             panel.child(action_library(
                 "inspector-action",
                 Some(&action),
-                picker.search,
                 &on_pick,
+                picker,
                 pal,
                 cx,
             ))
@@ -264,8 +275,8 @@ fn inherited_gesture_inspector(
             panel.child(action_library(
                 "inspector-gesture-override",
                 None,
-                picker.search,
                 &on_pick,
+                picker,
                 pal,
                 cx,
             ))
@@ -327,8 +338,8 @@ fn gesture_inspector(
             panel.child(action_library(
                 "inspector-gesture-action",
                 Some(&current),
-                picker.search,
                 &on_pick,
+                picker,
                 pal,
                 cx,
             ))
@@ -619,22 +630,23 @@ fn selection_card(
 fn action_library(
     id_prefix: &'static str,
     current: Option<&Action>,
-    action_search: &Entity<InputState>,
     on_pick: &PickFn,
+    picker: ActionPickerContext<'_>,
     pal: Palette,
     cx: &Context<MouseModelView>,
 ) -> impl IntoElement {
-    let query = action_search.read(cx).value();
+    let query = picker.search.read(cx).value();
     let rows = action_rows_matching(id_prefix, current, &query, on_pick, pal);
+    let shortcut = keyboard_shortcut_row(id_prefix, current, &query, on_pick, picker, pal);
     v_flex()
         .gap_2()
         .pt_1()
         .child(editor_section(tr!("Actions"), pal))
-        .child(control_input(action_search).cleanable(true))
+        .child(control_input(picker.search).cleanable(true))
         .child(
             v_flex()
                 .gap_0p5()
-                .when(rows.is_empty(), |list| {
+                .when(shortcut.is_none() && rows.is_empty(), |list| {
                     list.child(
                         div()
                             .py_3()
@@ -643,8 +655,92 @@ fn action_library(
                             .child(tr!("No actions found")),
                     )
                 })
+                .children(shortcut)
                 .children(rows),
         )
+}
+
+fn keyboard_shortcut_row(
+    id_prefix: &'static str,
+    current: Option<&Action>,
+    query: &str,
+    on_pick: &PickFn,
+    picker: ActionPickerContext<'_>,
+    pal: Palette,
+) -> Option<gpui::Div> {
+    if !keyboard_shortcut_matches(query) {
+        return None;
+    }
+    let selected =
+        picker.shortcut_editor_open || matches!(current, Some(Action::CustomShortcut(_)));
+    let seed = match current {
+        Some(Action::CustomShortcut(combo)) => combo.rendered_label(),
+        _ => String::new(),
+    };
+    let observer = picker.view.clone();
+    let shortcut_input = picker.shortcut_input.clone();
+    let submit_input = shortcut_input.clone();
+    let on_add = on_pick.clone();
+    Some(
+        v_flex()
+            .child(
+                MenuRow::new((id_prefix, SHORTCUT_ROW_KEY))
+                    .selected(selected)
+                    .role(Role::MenuItem)
+                    .aria_label(tr!("Keyboard shortcut"))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                svg()
+                                    .path("action-icons/keyboard.svg")
+                                    .size_4()
+                                    .flex_none()
+                                    .text_color(pal.text_muted),
+                            )
+                            .child(div().child(tr!("Keyboard shortcut"))),
+                    )
+                    .when(selected, |row| {
+                        row.child(
+                            Icon::new(IconName::Check)
+                                .size_3()
+                                .text_color(rgb(ACCENT_BLUE)),
+                        )
+                    })
+                    .on_click(move |_event, window, cx| {
+                        observer.update(cx, |view, cx| {
+                            view.open_shortcut_editor(seed.clone(), window, cx);
+                            cx.notify();
+                        });
+                    }),
+            )
+            .when(picker.shortcut_editor_open, |section| {
+                section.child(
+                    h_flex()
+                        .gap_2()
+                        .px_2()
+                        .pb_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(control_input(&shortcut_input).cleanable(true)),
+                        )
+                        .child(
+                            Button::new((id_prefix, SHORTCUT_ADD_KEY))
+                                .compact()
+                                .label(tr!("Add"))
+                                .on_click(move |_, window, cx| {
+                                    let shortcut = submit_input.read(cx).value().to_string();
+                                    if let Ok(combo) = shortcut.parse::<KeyCombo>() {
+                                        (on_add)(Action::CustomShortcut(combo), window, cx);
+                                    }
+                                }),
+                        ),
+                )
+            }),
+    )
 }
 
 fn gesture_action(

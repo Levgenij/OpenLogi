@@ -434,6 +434,7 @@ _version: 1
 "Palette": "Palet"
 "Book": "Boek"
 "Custom shortcut": "Aangepaste sneltoets"
+"Keyboard shortcut": "Sneltoets"
 "Shortcut, e.g. Cmd+Shift+P": "Sneltoets, bijv. Cmd+Shift+P"
 "Application, folder path, or URL": "Toepassing, mappad of URL"
 "Open application or folder": "Toepassing of map openen"

@@ -336,11 +336,12 @@ macro_rules! derive_action_core {
 
             /// All pickable actions in a deterministic order.
             ///
-            /// [`Action::CustomShortcut`] is intentionally excluded — it is opened via
-            /// "Record shortcut…" (P1.3), not selected from the catalog. Table rows
-            /// tagged `not_pickable` (currently only [`Action::ShowActionsRing`], the
-            /// fixed default for [`ButtonId::HapticPanel`](super::ButtonId::HapticPanel))
-            /// are excluded from the catalog the same way.
+            /// [`Action::CustomShortcut`] is intentionally excluded - it needs a
+            /// recorded chord, so pickers expose it as a dedicated "Keyboard shortcut"
+            /// row rather than a catalog entry. Table rows tagged `not_pickable`
+            /// (currently only [`Action::ShowActionsRing`], the fixed default for
+            /// [`ButtonId::HapticPanel`](super::ButtonId::HapticPanel)) are excluded
+            /// from the catalog the same way.
             #[must_use]
             pub fn catalog() -> Vec<Action> {
                 [ $( derive_action_core!(@item $variant $( $tag )?) ),* ]

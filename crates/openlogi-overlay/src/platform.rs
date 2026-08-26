@@ -30,8 +30,14 @@ pub fn configure_windows() {
 #[cfg(not(target_os = "macos"))]
 pub fn configure_application() {}
 
+/// Hide the Windows 11 DWM square border around the transparent ring HWND.
+#[cfg(target_os = "windows")]
+pub fn configure_windows() {
+    windows_overlay::hide_native_chrome();
+}
+
 /// Other GPUI backends need no additional native window configuration here.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn configure_windows() {}
 
 /// Owner of the native click-away event monitor; dropping it removes the
@@ -76,12 +82,48 @@ pub fn watch_clicks_outside(on_mouse_down: impl Fn() + 'static) -> Option<ClickA
     .map(ClickAwayMonitor)
 }
 
-/// Away from macOS no global click monitor is available; the ring keeps its
-/// in-window dismissal paths (center ×, slot activation, timeout).
-#[cfg(not(target_os = "macos"))]
+/// Owner of the native click-away mouse hook; dropping it unhooks and joins
+/// the dedicated thread.
+#[cfg(target_os = "windows")]
+pub struct ClickAwayMonitor {
+    thread_id: u32,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ClickAwayMonitor {
+    fn drop(&mut self) {
+        windows_overlay::stop_click_away(self.thread_id);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+/// Invoke `on_mouse_down` for every mouse-down whose hit-test is *not* this
+/// process, for as long as the returned monitor is held.
+///
+/// Low-level hooks see every mouse event, including those aimed at the ring,
+/// so the hook hit-tests first: clicks on this process keep hitting the GPUI
+/// handlers they always did. The hook never consumes the event, so a click
+/// elsewhere still lands where the user aimed it.
+#[cfg(target_os = "windows")]
+pub fn watch_clicks_outside(
+    on_mouse_down: impl Fn() + Send + Sync + 'static,
+) -> Option<ClickAwayMonitor> {
+    let (thread_id, join) = windows_overlay::watch_clicks_outside(on_mouse_down)?;
+    Some(ClickAwayMonitor {
+        thread_id,
+        join: Some(join),
+    })
+}
+
+/// Away from macOS/Windows no global click monitor is available; the ring
+/// keeps its in-window dismissal paths (center ×, slot activation, timeout).
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub struct ClickAwayMonitor(());
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn watch_clicks_outside(_on_mouse_down: impl Fn() + 'static) -> Option<ClickAwayMonitor> {
     None
 }
@@ -140,4 +182,248 @@ pub fn display_containing(x: f64, y: f64) -> Option<CursorDisplay> {
 #[cfg(not(target_os = "macos"))]
 pub fn display_containing(_x: f64, _y: f64) -> Option<CursorDisplay> {
     None
+}
+
+/// Win32 DWM chrome and the `WH_MOUSE_LL` click-away hook.
+#[cfg(target_os = "windows")]
+mod windows_overlay {
+    #![expect(
+        unsafe_code,
+        reason = "Win32 DWM attributes and WH_MOUSE_LL are C FFI; localized here"
+    )]
+
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread::{self, JoinHandle};
+
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+        DwmSetWindowAttribute,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, DispatchMessageW, EnumWindows, GetMessageW, GetWindowThreadProcessId,
+        HC_ACTION, IsWindowVisible, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
+        PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL,
+        WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WM_USER, WM_XBUTTONDOWN,
+        WindowFromPoint,
+    };
+
+    type ClickCb = Arc<dyn Fn() + Send + Sync + 'static>;
+
+    static CALLBACK: Mutex<Option<ClickCb>> = Mutex::new(None);
+
+    pub(super) fn hide_native_chrome() {
+        // SAFETY: the callback only inspects HWNDs for the duration of this
+        // enumeration and writes no caller memory.
+        unsafe {
+            let _ = EnumWindows(Some(hide_chrome_enum), 0);
+        }
+    }
+
+    unsafe extern "system" fn hide_chrome_enum(hwnd: HWND, _lparam: LPARAM) -> i32 {
+        // SAFETY: `hwnd` is a live top-level window from EnumWindows; pid is a
+        // writable u32. Visibility and process-id queries have no other
+        // preconditions.
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &raw mut pid);
+            if pid == GetCurrentProcessId() {
+                hide_hwnd_chrome(hwnd);
+            }
+        }
+        1
+    }
+
+    fn hide_hwnd_chrome(hwnd: HWND) {
+        let border = DWMWA_COLOR_NONE;
+        // SAFETY: `hwnd` is a visible window of this process; `border` lives
+        // for the call and is a COLORREF (4 bytes), matching DWMWA_BORDER_COLOR.
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR.cast_unsigned(),
+                std::ptr::from_ref(&border).cast(),
+                4,
+            );
+        }
+        let corners = DWMWCP_DONOTROUND;
+        // SAFETY: same HWND contract; `corners` is a DWORD matching the DWM
+        // corner-preference attribute size.
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE.cast_unsigned(),
+                std::ptr::from_ref(&corners).cast(),
+                4,
+            );
+        }
+    }
+
+    pub(super) fn watch_clicks_outside(
+        on_mouse_down: impl Fn() + Send + Sync + 'static,
+    ) -> Option<(u32, JoinHandle<()>)> {
+        let callback: ClickCb = Arc::new(on_mouse_down);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let join = thread::Builder::new()
+            .name("openlogi-overlay-click-away".into())
+            .spawn(move || hook_thread(callback, ready_tx))
+            .ok()?;
+        match ready_rx.recv() {
+            Ok(Some(thread_id)) => Some((thread_id, join)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn stop_click_away(thread_id: u32) {
+        // SAFETY: `thread_id` is the hook thread's id, whose message queue was
+        // created before the ready channel fired; WM_QUIT ends that loop.
+        unsafe {
+            let _ = PostThreadMessageW(thread_id, WM_QUIT, 0, 0);
+        }
+    }
+
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "callback and ready are moved onto the hook thread"
+    )]
+    fn hook_thread(callback: ClickCb, ready: mpsc::Sender<Option<u32>>) {
+        match CALLBACK.lock() {
+            Ok(mut slot) if slot.is_none() => {
+                *slot = Some(callback);
+            }
+            _ => {
+                let _ = ready.send(None);
+                return;
+            }
+        }
+
+        // SAFETY: GetCurrentThreadId has no preconditions.
+        let thread_id = unsafe { GetCurrentThreadId() };
+        let mut bootstrap_msg = MSG::default();
+        // SAFETY: a null HWND peeks this thread's queue; PM_NOREMOVE only
+        // inspects. Creating the queue here means PostThreadMessageW from Drop
+        // cannot race queue creation and be lost.
+        unsafe {
+            PeekMessageW(
+                &raw mut bootstrap_msg,
+                std::ptr::null_mut(),
+                WM_USER,
+                WM_USER,
+                PM_NOREMOVE,
+            );
+        }
+
+        // SAFETY: `mouse_proc` is a valid HOOKPROC; a null module handle plus
+        // thread id 0 install a global low-level mouse hook. Null means failure.
+        let hook = unsafe {
+            SetWindowsHookExW(
+                WH_MOUSE_LL,
+                Some(mouse_proc),
+                std::ptr::null_mut::<core::ffi::c_void>(),
+                0,
+            )
+        };
+        if hook.is_null() {
+            clear_callback();
+            let _ = ready.send(None);
+            return;
+        }
+
+        let _ = ready.send(Some(thread_id));
+        let mut msg = MSG::default();
+        loop {
+            // SAFETY: `msg` is a live MSG; a null HWND retrieves this thread's
+            // messages. Returns <= 0 on WM_QUIT or error.
+            let result = unsafe { GetMessageW(&raw mut msg, std::ptr::null_mut(), 0, 0) };
+            if result <= 0 {
+                break;
+            }
+            // SAFETY: `msg` was just filled by GetMessageW.
+            unsafe {
+                TranslateMessage(&raw const msg);
+                DispatchMessageW(&raw const msg);
+            }
+        }
+
+        // SAFETY: `hook` is the live handle returned above, unhooked once as
+        // the thread exits.
+        unsafe {
+            UnhookWindowsHookEx(hook);
+        }
+        clear_callback();
+    }
+
+    fn clear_callback() {
+        if let Ok(mut slot) = CALLBACK.lock() {
+            *slot = None;
+        }
+    }
+
+    fn call_next(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        // SAFETY: a null `hhk` is the documented way to invoke the next hook;
+        // the arguments are forwarded verbatim from the OS callback.
+        unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+    }
+
+    /// # Safety
+    /// Must only be installed as a `WH_MOUSE_LL` hook. When `code == HC_ACTION`,
+    /// Windows guarantees `lparam` points to a live `MSLLHOOKSTRUCT`.
+    unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if code != HC_ACTION.cast_signed() {
+            return call_next(code, wparam, lparam);
+        }
+        // SAFETY: `code == HC_ACTION` on a WH_MOUSE_LL hook, so `lparam` is the
+        // live MSLLHOOKSTRUCT pointer (or null, which we skip).
+        let Some(data) = (unsafe { hook_data(lparam) }) else {
+            return call_next(code, wparam, lparam);
+        };
+        if is_mouse_down(wparam) && !click_is_on_this_process(data.pt) {
+            let callback = CALLBACK.lock().ok().and_then(|slot| slot.clone());
+            if let Some(callback) = callback {
+                callback();
+            }
+        }
+        call_next(code, wparam, lparam)
+    }
+
+    /// # Safety
+    /// `lparam` must be the `lParam` of a `WH_MOUSE_LL` `HC_ACTION` callback.
+    unsafe fn hook_data(lparam: LPARAM) -> Option<MSLLHOOKSTRUCT> {
+        if lparam == 0 {
+            return None;
+        }
+        // SAFETY: by this function's contract `lparam` is non-zero and points
+        // to a live MSLLHOOKSTRUCT; we copy it by value and drop the pointer.
+        Some(unsafe { *(lparam as *const MSLLHOOKSTRUCT) })
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "WPARAM is pointer-sized by ABI but mouse messages fit in u32"
+    )]
+    fn is_mouse_down(wparam: WPARAM) -> bool {
+        matches!(
+            wparam as u32,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+        )
+    }
+
+    fn click_is_on_this_process(pt: POINT) -> bool {
+        // SAFETY: WindowFromPoint takes the point by value.
+        let hwnd = unsafe { WindowFromPoint(pt) };
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        // SAFETY: `hwnd` is a live window from WindowFromPoint; pid is writable.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &raw mut pid);
+        }
+        // SAFETY: GetCurrentProcessId has no preconditions.
+        pid == unsafe { GetCurrentProcessId() }
+    }
 }

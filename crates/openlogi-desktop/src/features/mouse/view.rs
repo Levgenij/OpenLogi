@@ -126,6 +126,8 @@ pub struct MouseModelView {
     gesture_active_dir: Option<GestureDirection>,
     action_picker_open: bool,
     action_search: Entity<InputState>,
+    shortcut_input: Entity<InputState>,
+    shortcut_editor_open: bool,
     _state_obs: Subscription,
 }
 
@@ -140,6 +142,8 @@ impl MouseModelView {
             }
         })
         .detach();
+        let shortcut_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr!("Shortcut, e.g. Cmd+Shift+P")));
         let state = AppState::global(cx);
         let state_obs = cx.subscribe(&state, |_view, _, event: &StateEvent, cx| {
             let relevant = match event {
@@ -165,6 +169,8 @@ impl MouseModelView {
             gesture_active_dir: None,
             action_picker_open: false,
             action_search,
+            shortcut_input,
+            shortcut_editor_open: false,
             _state_obs: state_obs,
         }
     }
@@ -173,15 +179,32 @@ impl MouseModelView {
     /// `cx.notify()` to re-render.
     pub(crate) fn set_gesture_selected_dir(&mut self, dir: Option<GestureDirection>) {
         self.gesture_active_dir = dir;
-        self.action_picker_open = false;
+        self.close_action_picker();
     }
 
     pub(super) fn toggle_action_picker(&mut self) {
         self.action_picker_open = !self.action_picker_open;
+        if !self.action_picker_open {
+            self.shortcut_editor_open = false;
+        }
     }
 
     pub(super) fn close_action_picker(&mut self) {
         self.action_picker_open = false;
+        self.shortcut_editor_open = false;
+    }
+
+    pub(super) fn open_shortcut_editor(
+        &mut self,
+        seed: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.shortcut_editor_open = true;
+        self.shortcut_input.update(cx, |input, cx| {
+            input.set_value(seed, window, cx);
+            input.focus(window, cx);
+        });
     }
 
     fn reset_for_device(&mut self, device_key: Option<&str>) {
@@ -192,15 +215,30 @@ impl MouseModelView {
         self.hovered = None;
         self.selected = None;
         self.gesture_active_dir = None;
-        self.action_picker_open = false;
+        self.close_action_picker();
     }
 
     fn select(&mut self, control: MouseControlId) {
         if self.selected != Some(control) {
             self.selected = Some(control);
             self.gesture_active_dir = None;
-            self.action_picker_open = false;
+            self.close_action_picker();
         }
+    }
+
+    fn restamp_placeholders(&self, window: &mut Window, cx: &mut App) {
+        crate::ui::components::localize_placeholder(
+            &self.action_search,
+            tr!("Search actions…"),
+            window,
+            cx,
+        );
+        crate::ui::components::localize_placeholder(
+            &self.shortcut_input,
+            tr!("Shortcut, e.g. Cmd+Shift+P"),
+            window,
+            cx,
+        );
     }
 }
 
@@ -228,12 +266,7 @@ fn set_control_hovered(
 
 impl Render for MouseModelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::ui::components::localize_placeholder(
-            &self.action_search,
-            tr!("Search actions…"),
-            window,
-            cx,
-        );
+        self.restamp_placeholders(window, cx);
         let (empty_bindings, empty_gesture_maps) = (BTreeMap::new(), BTreeMap::new());
         let MouseWorkspaceData {
             device_key,
@@ -318,12 +351,14 @@ impl Render for MouseModelView {
                 selected: self.selected,
                 gesture_direction: self.gesture_active_dir,
                 action_picker_open: self.action_picker_open,
+                shortcut_editor_open: self.shortcut_editor_open,
                 bindings,
                 gesture_maps,
                 editing_app: editing_app.as_deref(),
                 overridden,
             },
             &self.action_search,
+            &self.shortcut_input,
             &view,
             cx,
         );
@@ -969,12 +1004,14 @@ mod tests {
                     selected: Some(MouseControlId::Button(ButtonId::MiddleClick)),
                     gesture_direction: Some(GestureDirection::Up),
                     action_picker_open: false,
+                    shortcut_editor_open: false,
                     bindings: &bindings,
                     gesture_maps: &gesture_maps,
                     editing_app: None,
                     overridden: None,
                 },
                 &view.action_search,
+                &view.shortcut_input,
                 &entity,
                 cx,
             );
@@ -995,10 +1032,12 @@ mod tests {
         view.update(cx, |view, _| {
             view.selected = Some(MouseControlId::Button(ButtonId::Back));
             view.action_picker_open = true;
+            view.shortcut_editor_open = true;
 
             view.select(MouseControlId::Button(ButtonId::Forward));
 
             assert!(!view.action_picker_open);
+            assert!(!view.shortcut_editor_open);
         });
         drop(view);
         cx.update(|window, _| window.remove_window());
