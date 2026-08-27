@@ -62,7 +62,10 @@ fn main() -> Result<()> {
                 let Some(invocation) = observed else {
                     cx.update(|cx| {
                         for handle in cx.windows() {
-                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                            let Some(ring) = handle.downcast::<RingView>() else {
+                                continue;
+                            };
+                            let _ = ring.update(cx, |view, _, cx| view.dismiss(cx));
                         }
                     });
                     continue;
@@ -78,7 +81,7 @@ fn main() -> Result<()> {
                     let timeout_commands = commands.clone();
                     let session_id = invocation.session_id;
                     match cx.open_window(options, |_, cx| {
-                        cx.new(|_| RingView::new(invocation, commands))
+                        cx.new(|cx| RingView::mount(invocation, commands, cx))
                     }) {
                         Ok(handle) => {
                             live_session.set(session_id);
@@ -88,13 +91,11 @@ fn main() -> Result<()> {
                             cx.defer(|_cx| platform::configure_windows());
                             cx.spawn(async move |cx| {
                                 cx.background_executor().timer(DISPLAY_LIFETIME).await;
-                                if handle
-                                    .update(cx, |_, window, _| window.remove_window())
-                                    .is_ok()
-                                {
+                                let _ = handle.update(cx, |view, _, cx| {
                                     let _ = timeout_commands
                                         .send(OverlayCommand::Cancel { session_id });
-                                }
+                                    view.dismiss(cx);
+                                });
                             })
                             .detach();
                         }

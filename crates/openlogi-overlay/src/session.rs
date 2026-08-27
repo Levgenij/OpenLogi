@@ -88,12 +88,12 @@ pub(crate) fn dismiss_click_away(cx: &mut gpui::App, session_id: u64) {
         let Some(ring) = handle.downcast::<RingView>() else {
             continue;
         };
-        let _ = ring.update(cx, |view, window, _| {
+        let _ = ring.update(cx, |view, _, cx| {
             if !click_away_targets(session_id, view.session_id()) {
                 return;
             }
             view.cancel();
-            window.remove_window();
+            view.dismiss(cx);
         });
     }
 }
