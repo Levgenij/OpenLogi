@@ -6,8 +6,10 @@
 )]
 
 use std::cell::Cell;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::Threading::{
@@ -19,12 +21,12 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetWindowThreadProcessId, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSG,
-    MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
+    GetWindowThreadProcessId, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED,
+    LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON1, XBUTTON2,
 };
 
 use crate::{
@@ -33,6 +35,14 @@ use crate::{
 };
 
 const WHEEL_DELTA: f64 = 120.0;
+/// Reinstall `WH_KEYBOARD_LL` so this process is first in the hook chain
+/// before `SendInput`. Later hooks then see the stripped `LLKHF_INJECTED` flag.
+const WM_RESTACK_KEYBOARD: u32 = WM_USER + 1;
+const RESTACK_WAIT: Duration = Duration::from_millis(100);
+
+static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static KEYBOARD_HOOK: Mutex<Option<isize>> = Mutex::new(None);
+static RESTACK_WAITERS: Mutex<Vec<mpsc::Sender<()>>> = Mutex::new(Vec::new());
 
 thread_local! {
     /// Cursor position carried by the previous mouse message of any kind,
@@ -174,6 +184,10 @@ impl HookBackend for Backend {
             y: f64::from(point.y),
         })
     }
+
+    fn prepare_synthetic_keyboard() {
+        restack_keyboard_hook();
+    }
 }
 
 #[expect(
@@ -257,13 +271,21 @@ fn hook_thread(callback: HookCallback, ready: mpsc::Sender<Result<u32, HookError
         return;
     }
 
+    store_keyboard_hook(keyboard_hook);
+    HOOK_THREAD_ID.store(thread_id, Ordering::Release);
     let _ = ready.send(Ok(thread_id));
     message_loop();
+    HOOK_THREAD_ID.store(0, Ordering::Release);
 
-    // SAFETY: both handles are the live ones returned by SetWindowsHookExW,
-    // each unhooked exactly once here as the thread exits.
+    if let Some(keyboard_hook) = take_keyboard_hook() {
+        // SAFETY: handle came from SetWindowsHookExW on this thread and has
+        // not been unhooked yet.
+        unsafe {
+            UnhookWindowsHookEx(keyboard_hook);
+        }
+    }
+    // SAFETY: `mouse_hook` is the live handle returned above, unhooked once.
     unsafe {
-        UnhookWindowsHookEx(keyboard_hook);
         UnhookWindowsHookEx(mouse_hook);
     }
     clear_callback();
@@ -278,6 +300,11 @@ fn message_loop() {
         if result <= 0 {
             break;
         }
+        if msg.message == WM_RESTACK_KEYBOARD {
+            restack_keyboard_hook_on_thread();
+            notify_restack_waiters();
+            continue;
+        }
         // SAFETY: `msg` was just populated by GetMessageW and outlives the call.
         unsafe { TranslateMessage(&raw const msg) };
         // SAFETY: as above — `msg` is a live, initialized MSG.
@@ -289,6 +316,94 @@ fn clear_callback() {
     if let Ok(mut slot) = CALLBACK.lock() {
         *slot = None;
     }
+}
+
+fn synthetic_extra_info() -> usize {
+    usize::try_from(openlogi_inject::SYNTHETIC_EVENT_USER_DATA).unwrap_or(0)
+}
+
+fn store_keyboard_hook(hook: windows_sys::Win32::UI::WindowsAndMessaging::HHOOK) {
+    *KEYBOARD_HOOK.lock().unwrap_or_else(PoisonError::into_inner) = Some(hook as isize);
+}
+
+fn take_keyboard_hook() -> Option<windows_sys::Win32::UI::WindowsAndMessaging::HHOOK> {
+    KEYBOARD_HOOK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+        .map(|bits| bits as windows_sys::Win32::UI::WindowsAndMessaging::HHOOK)
+}
+
+fn restack_keyboard_hook() {
+    let thread_id = HOOK_THREAD_ID.load(Ordering::Acquire);
+    if thread_id == 0 {
+        return;
+    }
+    let (tx, rx) = mpsc::channel();
+    RESTACK_WAITERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(tx);
+    // SAFETY: `thread_id` is the hook thread's GetCurrentThreadId while the
+    // pump is running; a thread message needs no window.
+    let posted = unsafe { PostThreadMessageW(thread_id, WM_RESTACK_KEYBOARD, 0, 0) };
+    if posted == 0 {
+        return;
+    }
+    let _ = rx.recv_timeout(RESTACK_WAIT);
+}
+
+fn notify_restack_waiters() {
+    let waiters = std::mem::take(
+        &mut *RESTACK_WAITERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+    );
+    for tx in waiters {
+        let _ = tx.send(());
+    }
+}
+
+/// Install a new keyboard hook first, then drop the previous one so a failed
+/// `SetWindowsHookExW` cannot leave remapping uninstalled.
+fn restack_keyboard_hook_on_thread() {
+    // SAFETY: same contract as the initial WH_KEYBOARD_LL install on this thread.
+    let new_hook = unsafe {
+        SetWindowsHookExW(
+            WH_KEYBOARD_LL,
+            Some(keyboard_proc),
+            std::ptr::null_mut::<core::ffi::c_void>(),
+            0,
+        )
+    };
+    if new_hook.is_null() {
+        tracing::warn!("could not restack WH_KEYBOARD_LL; overlay tools may ignore injected keys");
+        return;
+    }
+    let old_hook = take_keyboard_hook();
+    store_keyboard_hook(new_hook);
+    if let Some(old_hook) = old_hook {
+        // SAFETY: `old_hook` is the previous live handle from SetWindowsHookExW.
+        unsafe {
+            UnhookWindowsHookEx(old_hook);
+        }
+    }
+}
+
+/// Clear `LLKHF_INJECTED` on OpenLogi's own `SendInput` so later keyboard
+/// hooks see a hardware-shaped key. Returns `true` when `data` was ours and
+/// must skip the remapper.
+fn unmark_our_synthetic_key(data: &mut KBDLLHOOKSTRUCT) -> bool {
+    let tagged = data.dwExtraInfo == synthetic_extra_info();
+    let ours = tagged || (openlogi_inject::is_injecting_keys() && data.flags & LLKHF_INJECTED != 0);
+    if !ours {
+        return false;
+    }
+    data.flags &= !(LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED);
+    // Physical keys carry extraInfo 0. Leaving our tag lets overlays that
+    // ignore non-zero extraInfo still drop the event after the flag is gone.
+    data.dwExtraInfo = 0;
+    true
 }
 
 /// Forward the event to the next hook in the chain — the default disposition
@@ -445,20 +560,24 @@ fn motion_delta(previous: POINT, pt: POINT) -> Option<(i32, i32)> {
 /// # Safety
 /// Must only be installed as a `WH_KEYBOARD_LL` hook via `SetWindowsHookExW`.
 /// When `code == HC_ACTION`, Windows guarantees `lparam` points to a live
-/// `KBDLLHOOKSTRUCT`; [`key_hook_data`] relies on that contract to
-/// dereference it.
+/// `KBDLLHOOKSTRUCT`.
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code != HC_ACTION.cast_signed() {
         return call_next(code, wparam, lparam);
     }
+    if lparam == 0 {
+        return call_next(code, wparam, lparam);
+    }
 
     // SAFETY: `keyboard_proc` is only installed as a WH_KEYBOARD_LL hook and
-    // this is the `code == HC_ACTION` arm, so `lparam` is the live
-    // `KBDLLHOOKSTRUCT` pointer `key_hook_data` requires.
-    let Some(data) = (unsafe { key_hook_data(lparam) }) else {
+    // this is the `code == HC_ACTION` arm with a non-null `lparam`, so it
+    // points to the live `KBDLLHOOKSTRUCT`. Mutating flags here is how later
+    // hooks (screenshot copy) see the event without `LLKHF_INJECTED`.
+    let data = unsafe { &mut *(lparam as *mut KBDLLHOOKSTRUCT) };
+    if unmark_our_synthetic_key(data) {
         return call_next(code, wparam, lparam);
-    };
-    let Some(event) = translate_key(wparam, data, current_modifiers()) else {
+    }
+    let Some(event) = translate_key(wparam, *data, current_modifiers()) else {
         return call_next(code, wparam, lparam);
     };
 
@@ -472,24 +591,6 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         EventDisposition::PassThrough => call_next(code, wparam, lparam),
         EventDisposition::Suppress => 1,
     }
-}
-
-/// Copy the `KBDLLHOOKSTRUCT` the OS passed in `lparam`, or `None` if `lparam`
-/// is null.
-///
-/// # Safety
-/// `lparam` must be the `lParam` the OS passes to a `WH_KEYBOARD_LL` hook
-/// procedure for an `HC_ACTION` event — i.e. it points to a live
-/// `KBDLLHOOKSTRUCT` (or is 0). Any other non-zero value is undefined behavior.
-unsafe fn key_hook_data(lparam: LPARAM) -> Option<KBDLLHOOKSTRUCT> {
-    if lparam == 0 {
-        return None;
-    }
-    // SAFETY: by this function's contract `lparam` is the WH_KEYBOARD_LL
-    // HC_ACTION lParam and is non-zero here, so it points to a live
-    // `KBDLLHOOKSTRUCT`. We copy it out by value (plain-old-data) and never
-    // retain the pointer.
-    Some(unsafe { *(lparam as *const KBDLLHOOKSTRUCT) })
 }
 
 /// Translate a `WH_KEYBOARD_LL` message into a [`KeyEvent`]. Returns `None`
@@ -686,6 +787,28 @@ mod tests {
         };
 
         assert!(translate_key(WM_KEYDOWN as WPARAM, data, KeyModifiers::default()).is_none());
+    }
+
+    #[test]
+    fn our_synthetic_keys_lose_the_injected_flag_for_later_hooks() {
+        let mut data = KBDLLHOOKSTRUCT {
+            vkCode: u32::from(VK_F1),
+            flags: LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED,
+            dwExtraInfo: super::synthetic_extra_info(),
+            ..KBDLLHOOKSTRUCT::default()
+        };
+        assert!(super::unmark_our_synthetic_key(&mut data));
+        assert_eq!(data.flags & LLKHF_INJECTED, 0);
+        assert_eq!(data.flags & LLKHF_LOWER_IL_INJECTED, 0);
+        assert_eq!(data.dwExtraInfo, 0);
+
+        let mut foreign = KBDLLHOOKSTRUCT {
+            flags: LLKHF_INJECTED,
+            dwExtraInfo: 0,
+            ..KBDLLHOOKSTRUCT::default()
+        };
+        assert!(!super::unmark_our_synthetic_key(&mut foreign));
+        assert_eq!(foreign.flags & LLKHF_INJECTED, LLKHF_INJECTED);
     }
 
     /// Ordinary typing keys are outside the Esc/F1–F19 vocabulary and must

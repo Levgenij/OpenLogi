@@ -14,6 +14,8 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+use openlogi_core::binding::Effect;
 use openlogi_core::binding::{Action, Binding, ButtonId, LONG_PRESS_THRESHOLD};
 use tracing::warn;
 
@@ -141,6 +143,11 @@ enum PressBehavior {
     LifecycleOnly,
     /// Existing behavior: fire once when the press starts.
     Immediate(Action),
+    /// Keyboard chords wait for release so overlay tools are not racing a
+    /// held mouse button. Windows only: screenshot copy and translate-
+    /// selection tools also need the source window still focused.
+    #[cfg(windows)]
+    OnRelease(Action),
     /// Wait for either release or the threshold, whichever occurs first.
     LongPressPending {
         short: Action,
@@ -155,6 +162,12 @@ impl PressBehavior {
     fn new(binding: Option<&Binding>, pressed_at: Instant) -> Self {
         match binding {
             None => Self::LifecycleOnly,
+            #[cfg(windows)]
+            Some(Binding::Single(action))
+                if matches!(action.effect(), Effect::Key(_) | Effect::Shortcut(_)) =>
+            {
+                Self::OnRelease(action.clone())
+            }
             Some(Binding::Single(action)) => Self::Immediate(action.clone()),
             Some(binding @ Binding::Gesture(_)) => Self::Immediate(binding.click_action()),
             Some(Binding::LongPress(binding)) => Self::LongPressPending {
@@ -169,6 +182,8 @@ impl PressBehavior {
         match self {
             Self::LongPressPending { deadline, .. } => Some(*deadline),
             Self::LifecycleOnly | Self::Immediate(_) | Self::LongPressFired => None,
+            #[cfg(windows)]
+            Self::OnRelease(_) => None,
         }
     }
 
@@ -176,12 +191,16 @@ impl PressBehavior {
         match self {
             Self::Immediate(action) => Some(action),
             Self::LifecycleOnly | Self::LongPressPending { .. } | Self::LongPressFired => None,
+            #[cfg(windows)]
+            Self::OnRelease(_) => None,
         }
     }
 
     fn release_action(&self) -> Option<&Action> {
         match self {
             Self::LongPressPending { short, .. } => Some(short),
+            #[cfg(windows)]
+            Self::OnRelease(short) => Some(short),
             Self::LifecycleOnly | Self::Immediate(_) | Self::LongPressFired => None,
         }
     }

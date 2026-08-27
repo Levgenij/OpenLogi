@@ -14,7 +14,7 @@ use std::io;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
-use openlogi_core::binding::{Action, Binding, ButtonId, KeyCombo};
+use openlogi_core::binding::{Action, Binding, ButtonId, Effect, KeyCombo};
 use openlogi_hid::{CaptureChannel, ChannelRegistry};
 use tracing::{info, warn};
 
@@ -73,6 +73,18 @@ struct ActionExecutor {
     action_ring: tokio::sync::mpsc::UnboundedSender<Option<String>>,
 }
 
+fn inject_keys(send: impl FnOnce()) {
+    openlogi_hook::prepare_synthetic_keyboard();
+    send();
+}
+
+fn needs_keyboard_hook_restack(action: &Action) -> bool {
+    matches!(
+        action.effect(),
+        Effect::Shortcut(_) | Effect::Key(_) | Effect::HeldKey(_) | Effect::Script(_)
+    )
+}
+
 impl ActionExecutor {
     fn dispatch(&self, action: &Action, device_key: Option<&str>) {
         if matches!(action, Action::ShowActionsRing) {
@@ -126,14 +138,18 @@ impl ActionExecutor {
             // action so the browser navigates only once.
             Action::BrowserBack | Action::BrowserForward => {
                 if browser_nav_debounce_ok(action) {
-                    openlogi_inject::execute(action);
+                    inject_keys(|| openlogi_inject::execute(action));
                 } else {
                     info!(action = %action.label(), "browser nav debounced — duplicate dispatch path suppressed");
                 }
                 None
             }
             other => {
-                openlogi_inject::execute(other);
+                if needs_keyboard_hook_restack(other) {
+                    inject_keys(|| openlogi_inject::execute(other));
+                } else {
+                    openlogi_inject::execute(other);
+                }
                 None
             }
         };
@@ -180,7 +196,7 @@ impl ButtonEventHandler {
             }
             ButtonRuntimeEvent::Ended { press, reason } => {
                 if let Some(combo) = self.held.end(press.token()) {
-                    openlogi_inject::release_hold(&combo);
+                    inject_keys(|| openlogi_inject::release_hold(&combo));
                 }
                 if let EndReason::Canceled(reason) = reason {
                     match press.control() {
@@ -199,9 +215,9 @@ impl ButtonEventHandler {
     fn start_action(&mut self, press: &PressToken, action: &Action, device_key: Option<&str>) {
         match self.held.start(press, action) {
             HoldStart::NotHeld => self.executor.dispatch(action, device_key),
-            HoldStart::Started(combo) => openlogi_inject::press_hold(&combo),
+            HoldStart::Started(combo) => inject_keys(|| openlogi_inject::press_hold(&combo)),
             HoldStart::Replaced { old, new } => {
-                openlogi_inject::replace_hold(&old, &new);
+                inject_keys(|| openlogi_inject::replace_hold(&old, &new));
             }
         }
     }

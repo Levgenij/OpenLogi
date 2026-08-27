@@ -352,6 +352,11 @@ trait HookBackend {
         Vec::new()
     }
 
+    /// See [`crate::prepare_synthetic_keyboard`]. Windows restacks
+    /// `WH_KEYBOARD_LL` so later hooks see OpenLogi's `SendInput` without
+    /// `LLKHF_INJECTED`.
+    fn prepare_synthetic_keyboard() {}
+
     /// See [`crate::frontmost_application`].
     fn frontmost_app() -> Option<ForegroundApp> {
         None
@@ -492,6 +497,17 @@ impl Hook {
     pub fn list_event_taps() -> Vec<EventTapInfo> {
         Backend::list_event_taps()
     }
+}
+
+/// Put this process first in the `WH_KEYBOARD_LL` chain before keyboard
+/// `SendInput`.
+///
+/// Screenshot overlays skip keys with `LLKHF_INJECTED`. Restacking lets our
+/// hook clear that flag on events tagged with
+/// [`openlogi_inject::SYNTHETIC_EVENT_USER_DATA`] before `CallNextHookEx`.
+/// No-op when no Windows hook is running, and on macOS/Linux.
+pub fn prepare_synthetic_keyboard() {
+    Backend::prepare_synthetic_keyboard();
 }
 
 /// Return the currently frontmost application.

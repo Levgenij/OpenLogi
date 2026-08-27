@@ -15,6 +15,7 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use openlogi_core::binding::KeyboardUsage;
 use openlogi_core::binding::{Action, KeyCombo};
 use openlogi_core::scroll::ScrollDelta;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -24,6 +25,26 @@ mod linux;
 
 #[cfg(target_os = "windows")]
 mod windows;
+
+/// True while this process is inside a keyboard `SendInput`. The Windows hook
+/// uses this when `dwExtraInfo` does not round-trip.
+static KEY_INJECTION: AtomicBool = AtomicBool::new(false);
+
+/// Whether OpenLogi is currently synthesising keyboard input on this process.
+#[must_use]
+pub fn is_injecting_keys() -> bool {
+    KEY_INJECTION.load(Ordering::Acquire)
+}
+
+#[cfg(target_os = "windows")]
+fn begin_key_injection() {
+    KEY_INJECTION.store(true, Ordering::Release);
+}
+
+#[cfg(target_os = "windows")]
+fn end_key_injection() {
+    KEY_INJECTION.store(false, Ordering::Release);
+}
 
 /// Which isolated edge of a held keyboard chord to synthesize.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -430,7 +451,9 @@ pub fn action_device_path() -> Option<std::path::PathBuf> {
 /// [`execute`] synthesizes on macOS, so OpenLogi's own `CGEventTap` can
 /// recognize and skip its own injections. Without it, a gesture/button action
 /// that posts a mouse button (e.g. a remapped `MiddleClick`) would re-enter the
-/// hook — and for a gesture button, be misread as a fresh hold, looping. The
+/// hook - and for a gesture button, be misread as a fresh hold, looping. On
+/// Windows the same value is `KEYBDINPUT.dwExtraInfo`, so the keyboard hook
+/// can clear `LLKHF_INJECTED` for later listeners (screenshot copy). The
 /// value is arbitrary but distinctive ("OLGI"); real events carry `0` here.
 pub const SYNTHETIC_EVENT_USER_DATA: i64 = 0x4F4C_4749;
 

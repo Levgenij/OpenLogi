@@ -727,6 +727,48 @@ fn function_key_hold_has_one_balanced_lifecycle() {
     assert!(owner.shutdown());
 }
 
+#[cfg(windows)]
+#[test]
+fn single_copy_fires_on_release() {
+    let binding = Binding::Single(Action::Copy);
+    let mut state = ButtonState::default();
+    let pressed_at = Instant::now();
+    let press = ActivePress {
+        token: PressToken::hook_for_test(1, ButtonId::Back),
+        behavior: PressBehavior::new(Some(&binding), pressed_at),
+    };
+    let mut events = Vec::new();
+
+    process_input(&mut state, ButtonInput::Down(press.clone()), &mut |event| {
+        events.push(event);
+    });
+    assert!(
+        events
+            .iter()
+            .all(|event| matches!(event, ButtonRuntimeEvent::Started(_))),
+        "Copy must not fire on mouse-down"
+    );
+
+    events.clear();
+    process_input(
+        &mut state,
+        ButtonInput::Up {
+            key: press.token.key.clone(),
+            released_at: pressed_at,
+        },
+        &mut |event| {
+            events.push(event);
+        },
+    );
+    assert!(matches!(
+        &events[0],
+        ButtonRuntimeEvent::Triggered {
+            action: Action::Copy,
+            ..
+        }
+    ));
+}
+
 #[test]
 fn worker_emits_balanced_shutdown_and_rejects_later_input() {
     let (sent, received) = mpsc::channel();

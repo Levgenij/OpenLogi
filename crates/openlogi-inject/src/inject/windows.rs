@@ -25,17 +25,31 @@ const WHEEL_DELTA_F64: f64 = 120.0;
 static SCROLL_QUANTIZER: LazyLock<Mutex<ScrollQuantizer>> =
     LazyLock::new(|| Mutex::new(ScrollQuantizer::default()));
 
-const VK_C: u16 = 0x43;
 const VK_D: u16 = 0x44;
 const VK_L: u16 = 0x4C;
 const VK_S: u16 = 0x53;
 const VK_TAB: u16 = 0x09;
+const VK_PRIOR: u16 = 0x21;
+const VK_NEXT: u16 = 0x22;
+const VK_END: u16 = 0x23;
+const VK_HOME: u16 = 0x24;
 const VK_LEFT: u16 = 0x25;
+const VK_UP: u16 = 0x26;
 const VK_RIGHT: u16 = 0x27;
+const VK_DOWN: u16 = 0x28;
+const VK_SNAPSHOT: u16 = 0x2C;
+const VK_INSERT: u16 = 0x2D;
+const VK_DELETE: u16 = 0x2E;
+const VK_LWIN: u16 = 0x5B;
+const VK_RWIN: u16 = 0x5C;
+const VK_APPS: u16 = 0x5D;
+const VK_DIVIDE: u16 = 0x6F;
+const VK_NUMLOCK: u16 = 0x90;
 const VK_LSHIFT: u16 = 0xA0;
 const VK_LCONTROL: u16 = 0xA2;
+const VK_RCONTROL: u16 = 0xA3;
 const VK_LMENU: u16 = 0xA4;
-const VK_LWIN: u16 = 0x5B;
+const VK_RMENU: u16 = 0xA5;
 const VK_BROWSER_BACK: u16 = 0xA6;
 const VK_BROWSER_FORWARD: u16 = 0xA7;
 const VK_VOLUME_MUTE: u16 = 0xAD;
@@ -44,6 +58,10 @@ const VK_VOLUME_UP: u16 = 0xAF;
 const VK_MEDIA_NEXT_TRACK: u16 = 0xB0;
 const VK_MEDIA_PREV_TRACK: u16 = 0xB1;
 const VK_MEDIA_PLAY_PAUSE: u16 = 0xB3;
+/// Overlay accelerators (`RegisterHotKey`, screenshot copy) run on key-down
+/// and often synthesise their own follow-up before a batched key-up is
+/// delivered. Split the chord so downs are visible while the keys are held.
+const KEY_HOLD: std::time::Duration = std::time::Duration::from_millis(50);
 
 // XBUTTON1/XBUTTON2 from WinUser.h — windows-sys puts them behind the
 // Win32_UI_WindowsAndMessaging feature; not worth enabling for two
@@ -218,16 +236,25 @@ fn post_click(button: MouseButton) {
 }
 
 fn post_key(vk: u16, modifiers: &[u16]) {
-    let mut inputs = Vec::with_capacity(modifiers.len() * 2 + 2);
-    for modifier in modifiers {
-        inputs.push(key_input(*modifier, false));
-    }
-    inputs.push(key_input(vk, false));
-    inputs.push(key_input(vk, true));
-    for modifier in modifiers.iter().rev() {
-        inputs.push(key_input(*modifier, true));
-    }
-    send_inputs(&inputs);
+    with_key_injection(|| {
+        if modifiers.is_empty() {
+            send_inputs(&[key_input(vk, false), key_input(vk, true)]);
+            return;
+        }
+        let mut downs = Vec::with_capacity(modifiers.len() + 1);
+        for modifier in modifiers {
+            downs.push(key_input(*modifier, false));
+        }
+        downs.push(key_input(vk, false));
+        send_inputs(&downs);
+        std::thread::sleep(KEY_HOLD);
+        let mut ups = Vec::with_capacity(modifiers.len() + 1);
+        ups.push(key_input(vk, true));
+        for modifier in modifiers.iter().rev() {
+            ups.push(key_input(*modifier, true));
+        }
+        send_inputs(&ups);
+    });
 }
 
 /// Synthesise one scroll tick in direction `(dx, dy)`. Unit direction
@@ -302,16 +329,18 @@ fn combo_modifiers(combo: &KeyCombo) -> Vec<u16> {
 
 /// Emit one edge for the physical keys whose ownership changed.
 pub(super) fn hold_keys(keys: &[HeldKey], phase: KeyPhase) {
-    let keys: Vec<_> = keys
-        .iter()
-        .filter_map(|key| held_virtual_key(*key))
-        .collect();
-    let key_up = phase == KeyPhase::Up;
-    let mut inputs: Vec<_> = keys.iter().map(|key| key_input(*key, key_up)).collect();
-    if key_up {
-        inputs.reverse();
-    }
-    send_inputs(&inputs);
+    with_key_injection(|| {
+        let keys: Vec<_> = keys
+            .iter()
+            .filter_map(|key| held_virtual_key(*key))
+            .collect();
+        let key_up = phase == KeyPhase::Up;
+        let mut inputs: Vec<_> = keys.iter().map(|key| key_input(*key, key_up)).collect();
+        if key_up {
+            inputs.reverse();
+        }
+        send_inputs(&inputs);
+    });
 }
 
 fn held_virtual_key(key: HeldKey) -> Option<u16> {
@@ -382,11 +411,60 @@ fn key_stroke(vk: u16, key_up: bool) -> KEYBDINPUT {
     }
 }
 
+struct KeyInjectionGuard;
+
+impl Drop for KeyInjectionGuard {
+    fn drop(&mut self) {
+        super::end_key_injection();
+    }
+}
+
+fn with_key_injection(send: impl FnOnce()) {
+    super::begin_key_injection();
+    let _guard = KeyInjectionGuard;
+    send();
+}
+
 fn virtual_key_scan(vk: u16) -> (u16, bool) {
     // SAFETY: `MAPVK_VK_TO_VSC_EX` is a pure table lookup; `vk` is a Win32 virtual-key.
     let mapped = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
     let scan = u16::try_from(mapped & 0xFF).unwrap_or(0);
-    (scan, mapped & 0xFF00 != 0)
+    (scan, mapped & 0xFF00 != 0 || is_extended_key(vk))
+}
+
+/// Keys whose scan code lives on the E0 page. `MapVirtualKeyW` omits the
+/// prefix for several of these; without the flag, arrows arrive as numpad
+/// 2/4/6/8.
+fn is_extended_key(vk: u16) -> bool {
+    matches!(
+        vk,
+        VK_PRIOR
+            | VK_NEXT
+            | VK_END
+            | VK_HOME
+            | VK_LEFT
+            | VK_UP
+            | VK_RIGHT
+            | VK_DOWN
+            | VK_SNAPSHOT
+            | VK_INSERT
+            | VK_DELETE
+            | VK_LWIN
+            | VK_RWIN
+            | VK_APPS
+            | VK_DIVIDE
+            | VK_NUMLOCK
+            | VK_RCONTROL
+            | VK_RMENU
+            | VK_BROWSER_BACK
+            | VK_BROWSER_FORWARD
+            | VK_VOLUME_MUTE
+            | VK_VOLUME_DOWN
+            | VK_VOLUME_UP
+            | VK_MEDIA_NEXT_TRACK
+            | VK_MEDIA_PREV_TRACK
+            | VK_MEDIA_PLAY_PAUSE
+    )
 }
 
 fn mouse_input(flags: u32, data: i32) -> INPUT {
@@ -411,7 +489,7 @@ mod tests {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP};
 
     use super::{
-        VK_BROWSER_BACK, VK_BROWSER_FORWARD, VK_C, VK_LCONTROL, VK_LEFT, combo, combo_modifiers,
+        VK_BROWSER_BACK, VK_BROWSER_FORWARD, VK_LCONTROL, VK_LEFT, combo, combo_modifiers,
         key_stroke,
     };
 
@@ -468,8 +546,8 @@ mod tests {
     /// extended arrows so SendInput looks like a physical key.
     #[test]
     fn key_stroke_looks_like_a_physical_key() {
-        let letter = key_stroke(VK_C, false);
-        assert_eq!(letter.wVk, VK_C);
+        let letter = key_stroke(u16::from(b'C'), false);
+        assert_eq!(letter.wVk, u16::from(b'C'));
         assert_ne!(letter.wScan, 0, "scan code 0 is the synthetic-only tell");
         assert_eq!(letter.dwFlags, 0);
         assert_eq!(
