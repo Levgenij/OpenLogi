@@ -83,6 +83,9 @@ fn main() -> Result<()> {
                         Ok(handle) => {
                             live_session.set(session_id);
                             platform::configure_windows();
+                            // GPUI reapplies Transparent accent on the first
+                            // frame; strip the square fill again after that.
+                            cx.defer(|_cx| platform::configure_windows());
                             cx.spawn(async move |cx| {
                                 cx.background_executor().timer(DISPLAY_LIFETIME).await;
                                 if handle

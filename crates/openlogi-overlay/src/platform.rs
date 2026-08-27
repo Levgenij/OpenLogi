@@ -132,12 +132,16 @@ pub fn watch_clicks_outside(_on_mouse_down: impl Fn() + 'static) -> Option<Click
 /// space that `openlogi_hook::cursor_position()` reports.
 pub struct CursorDisplay {
     /// Native display id; on macOS the `CGDirectDisplayID`, numerically equal
-    /// to GPUI's `DisplayId` for the same display.
+    /// to GPUI's `DisplayId` for the same display. On Windows, the `HMONITOR`
+    /// pointer bits, matching GPUI's `DisplayId` for that monitor.
     pub id: u64,
     /// Global origin (top-left corner) of the display, in points.
     pub origin: (f64, f64),
     /// Display size in points.
     pub size: (f64, f64),
+    /// Physical pixels per point. macOS reports the cursor in points already
+    /// (`1.0`). Windows `GetCursorPos` is physical, so this is DPI/96.
+    pub scale: f64,
 }
 
 /// Find the display whose global bounds contain the point `(x, y)`.
@@ -173,13 +177,21 @@ pub fn display_containing(x: f64, y: f64) -> Option<CursorDisplay> {
             id: u64::from(id),
             origin: (bounds.origin.x, bounds.origin.y),
             size: (bounds.size.width, bounds.size.height),
+            scale: 1.0,
         })
     })
 }
 
-/// Away from macOS the GPUI display list already carries global origins, so
-/// there is nothing to resolve natively.
-#[cfg(not(target_os = "macos"))]
+/// Map a physical `GetCursorPos` point to the monitor that contains it, in
+/// GPUI's logical (DIP) global space.
+#[cfg(target_os = "windows")]
+pub fn display_containing(x: f64, y: f64) -> Option<CursorDisplay> {
+    windows_overlay::display_containing(x, y)
+}
+
+/// Linux GPUI displays already carry global origins in the same space as the
+/// hook, so there is nothing to resolve natively.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn display_containing(_x: f64, _y: f64) -> Option<CursorDisplay> {
     None
 }
@@ -195,18 +207,26 @@ mod windows_overlay {
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread::{self, JoinHandle};
 
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Dwm::{
-        DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+        DWMSBT_NONE, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_COLOR_NONE,
+        DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
         DwmSetWindowAttribute,
     };
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateEllipticRgn, GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint,
+        SetWindowRgn,
+    };
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, EnumWindows, GetMessageW, GetWindowThreadProcessId,
+        CS_DROPSHADOW, CallNextHookEx, DispatchMessageW, EnumWindows, GCL_STYLE,
+        GCLP_HBRBACKGROUND, GetClassLongPtrW, GetMessageW, GetWindowRect, GetWindowThreadProcessId,
         HC_ACTION, IsWindowVisible, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
-        PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL,
-        WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WM_USER, WM_XBUTTONDOWN,
-        WindowFromPoint,
+        PostThreadMessageW, SetClassLongPtrW, SetWindowsHookExW, TranslateMessage,
+        UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN,
+        WM_USER, WM_XBUTTONDOWN, WindowFromPoint,
     };
 
     type ClickCb = Arc<dyn Fn() + Send + Sync + 'static>;
@@ -239,14 +259,20 @@ mod windows_overlay {
     }
 
     fn hide_hwnd_chrome(hwnd: HWND) {
-        let border = DWMWA_COLOR_NONE;
-        // SAFETY: `hwnd` is a visible window of this process; `border` lives
-        // for the call and is a COLORREF (4 bytes), matching DWMWA_BORDER_COLOR.
+        let none = DWMWA_COLOR_NONE;
+        // SAFETY: `hwnd` is a visible window of this process; `none` lives
+        // for the call and is a COLORREF (4 bytes).
         unsafe {
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_BORDER_COLOR.cast_unsigned(),
-                std::ptr::from_ref(&border).cast(),
+                std::ptr::from_ref(&none).cast(),
+                4,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CAPTION_COLOR.cast_unsigned(),
+                std::ptr::from_ref(&none).cast(),
                 4,
             );
         }
@@ -261,6 +287,164 @@ mod windows_overlay {
                 4,
             );
         }
+        let backdrop = DWMSBT_NONE;
+        // SAFETY: same HWND contract; `backdrop` is a DWORD matching
+        // DWMWA_SYSTEMBACKDROP_TYPE. NONE stops Mica from filling the square.
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE.cast_unsigned(),
+                std::ptr::from_ref(&backdrop).cast(),
+                4,
+            );
+        }
+        // SAFETY: `hwnd` is a live window of this process; GCL_STYLE /
+        // GCLP_HBRBACKGROUND are the documented class-style indexes. The
+        // overlay process only hosts this popup, so clearing the shared
+        // class brush cannot leak onto another window. CS_DROPSHADOW is the
+        // square HWND shadow; a null background brush stops USER32 filling
+        // the client with an opaque card before DirectComposition paints.
+        unsafe {
+            let style = GetClassLongPtrW(hwnd, GCL_STYLE);
+            let _ = SetClassLongPtrW(
+                hwnd,
+                GCL_STYLE,
+                (style & !(CS_DROPSHADOW as usize)).cast_signed(),
+            );
+            let _ = SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, 0);
+        }
+        // GPUI's Transparent appearance sets AccentPolicy state=2 flags=2,
+        // which paints a solid square fill plus a drop shadow. Disable the
+        // accent entirely so DirectComposition's per-pixel alpha is the
+        // only compositor path. Do not call DwmExtendFrameIntoClientArea(-1):
+        // that extends DWM glass across the whole client and is the grey
+        // rectangle behind the circle.
+        disable_composition_fill(hwnd);
+        clip_hwnd_to_ellipse(hwnd);
+    }
+
+    fn clip_hwnd_to_ellipse(hwnd: HWND) {
+        let mut rect = RECT::default();
+        // SAFETY: `hwnd` is a live top-level window of this process; `rect`
+        // is a writable RECT for the duration of the call.
+        if unsafe { GetWindowRect(hwnd, &raw mut rect) } == 0 {
+            return;
+        }
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        // SAFETY: the ellipse is in window-relative pixels; SetWindowRgn
+        // takes ownership of a successful HRGN. A null region is a failed
+        // GDI alloc and must not be passed to SetWindowRgn.
+        unsafe {
+            let region = CreateEllipticRgn(0, 0, width, height);
+            if region.is_null() {
+                return;
+            }
+            let _ = SetWindowRgn(hwnd, region, 1);
+        }
+    }
+
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: u32,
+        accent_flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
+    }
+
+    #[repr(C)]
+    struct WindowCompositionAttribData {
+        attrib: u32,
+        pv_data: *mut core::ffi::c_void,
+        cb_data: usize,
+    }
+
+    fn disable_composition_fill(hwnd: HWND) {
+        type SetWindowCompositionAttribute =
+            unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32;
+        // SAFETY: GetModuleHandleA with a process-lifetime C string; a null
+        // module means the lookup failed and we skip the override.
+        let user32 = unsafe { GetModuleHandleA(c"user32.dll".as_ptr().cast()) };
+        if user32.is_null() {
+            return;
+        }
+        // SAFETY: `user32` is a live module handle; the proc name is a
+        // process-lifetime C string.
+        let Some(raw) =
+            (unsafe { GetProcAddress(user32, c"SetWindowCompositionAttribute".as_ptr().cast()) })
+        else {
+            return;
+        };
+        // SAFETY: GetProcAddress returned a symbol of this name; the Win32
+        // contract is that it matches SetWindowCompositionAttribute's ABI.
+        let set: SetWindowCompositionAttribute = unsafe { std::mem::transmute(raw) };
+        // accent_state 0 = ACCENT_DISABLED. DirectComposition already owns
+        // the swapchain (WS_EX_NOREDIRECTIONBITMAP); any non-zero accent
+        // fills the HWND with a grey card.
+        let mut accent = AccentPolicy {
+            accent_state: 0,
+            accent_flags: 0,
+            gradient_color: 0,
+            animation_id: 0,
+        };
+        let mut data = WindowCompositionAttribData {
+            attrib: 0x13,
+            pv_data: std::ptr::from_mut(&mut accent).cast(),
+            cb_data: size_of::<AccentPolicy>(),
+        };
+        // SAFETY: `data` points at `accent` for the duration of this call;
+        // attrib 0x13 is WCA_ACCENT_POLICY.
+        unsafe {
+            let _ = set(hwnd, std::ptr::from_mut(&mut data));
+        }
+    }
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "GetCursorPos is integer; monitor rects and DPI convert to f64 without wrapping"
+    )]
+    pub(super) fn display_containing(x: f64, y: f64) -> Option<super::CursorDisplay> {
+        let point = POINT {
+            x: x as i32,
+            y: y as i32,
+        };
+        // SAFETY: MonitorFromPoint takes the point by value; NULL means the
+        // cursor is not on any monitor.
+        let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONULL) };
+        if monitor.is_null() {
+            return None;
+        }
+        let mut info = MONITORINFO {
+            cbSize: u32::try_from(size_of::<MONITORINFO>()).unwrap_or(u32::MAX),
+            ..MONITORINFO::default()
+        };
+        // SAFETY: `info.cbSize` is set; `monitor` is a live HMONITOR from
+        // MonitorFromPoint.
+        if unsafe { GetMonitorInfoW(monitor, &raw mut info) } == 0 {
+            return None;
+        }
+        let mut dpi_x = 0u32;
+        let mut dpi_y = 0u32;
+        // SAFETY: `dpi_x`/`dpi_y` are writable u32s; MDT_EFFECTIVE_DPI is the
+        // documented type for this mapping.
+        let dpi_ok =
+            unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &raw mut dpi_x, &raw mut dpi_y) };
+        let _ = dpi_y;
+        let dpi = if dpi_ok == 0 && dpi_x > 0 { dpi_x } else { 96 };
+        let scale = f64::from(dpi) / 96.0;
+        let rc = info.rcMonitor;
+        Some(super::CursorDisplay {
+            id: monitor as usize as u64,
+            origin: (f64::from(rc.left) / scale, f64::from(rc.top) / scale),
+            size: (
+                f64::from(rc.right - rc.left) / scale,
+                f64::from(rc.bottom - rc.top) / scale,
+            ),
+            scale,
+        })
     }
 
     pub(super) fn watch_clicks_outside(

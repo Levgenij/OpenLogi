@@ -4,11 +4,13 @@
 //! clamped to the display it came up on, so a ring raised near a screen edge
 //! stays whole instead of being cut off.
 
+use std::time::Duration;
+
 use gpui::{
-    Bounds, Context, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels, Point, Render,
-    SharedString, Size, StatefulInteractiveElement as _, Styled, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, point,
-    prelude::FluentBuilder as _, px, svg,
+    Animation, AnimationExt as _, Bounds, Context, Hsla, InteractiveElement, IntoElement,
+    ParentElement, Pixels, Point, Render, SharedString, Size, StatefulInteractiveElement as _,
+    Styled, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div,
+    ease_out_quint, point, prelude::FluentBuilder as _, px, svg, transparent_black,
 };
 use openlogi_core::binding::ActionRingSlot;
 use openlogi_ipc::ActionRingInvocation;
@@ -21,7 +23,9 @@ use crate::platform;
 
 pub(crate) const WINDOW_SIZE: f32 = 360.0;
 pub(crate) const SLOT_SIZE: f32 = 54.0;
+const SLOT_HOVER_GROW: f32 = 12.0;
 pub(crate) const RADIUS: f32 = 122.0;
+const PANEL_DIAMETER: f32 = WINDOW_SIZE - 36.0;
 
 /// The ring's own neutral scale. It floats over whatever is on the desktop, so
 /// unlike the settings app it cannot take its surfaces from the OS appearance —
@@ -92,49 +96,64 @@ impl RingView {
         let (left, top) = slot.placement(WINDOW_SIZE, RADIUS, SLOT_SIZE);
         let session_id = self.invocation.session_id;
         let activate = self.commands.clone();
-        Some(
-            div()
-                .id(("ring-slot", slot.index()))
-                .absolute()
-                .left(px(left))
-                .top(px(top))
-                .size(px(SLOT_SIZE))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .bg(if selected {
-                    color::accent_at_lightness(SELECTED_FILL_L)
-                } else {
-                    SLOT_RESTING
-                })
-                .when(selected, |slot| {
-                    slot.border_2()
-                        .border_color(color::accent_at_lightness(SELECTED_BORDER_L))
-                })
-                .shadow_md()
-                .text_color(GLYPH)
-                .cursor_pointer()
-                .child(svg().path(icon_path).size(px(22.0)).text_color(GLYPH))
-                .on_hover(cx.listener(move |this, hovered, _, cx| {
-                    if *hovered && this.hovered != Some(slot) {
-                        this.hovered = Some(slot);
-                        let _ = this
-                            .commands
-                            .send(OverlayCommand::Hover { session_id, slot });
-                        cx.notify();
-                    } else if !*hovered && this.hovered == Some(slot) {
-                        this.hovered = None;
-                        cx.notify();
-                    }
-                }))
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    let _ = activate.send(OverlayCommand::Activate { session_id, slot });
-                    window.remove_window();
-                })
-                .into_any_element(),
-        )
+        let hover = Animation::new(Duration::from_millis(180)).with_easing(ease_out_back);
+        let element = div()
+            .id(("ring-slot", slot.index()))
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .size(px(SLOT_SIZE))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(if selected {
+                color::accent_at_lightness(SELECTED_FILL_L)
+            } else {
+                SLOT_RESTING
+            })
+            .when(selected, |slot| {
+                slot.border_2()
+                    .border_color(color::accent_at_lightness(SELECTED_BORDER_L))
+            })
+            .text_color(GLYPH)
+            .cursor_pointer()
+            .active(|slot| slot.opacity(0.82))
+            .child(svg().path(icon_path).size(px(22.0)).text_color(GLYPH))
+            .on_hover(cx.listener(move |this, hovered, _, cx| {
+                if *hovered && this.hovered != Some(slot) {
+                    this.hovered = Some(slot);
+                    let _ = this
+                        .commands
+                        .send(OverlayCommand::Hover { session_id, slot });
+                    cx.notify();
+                } else if !*hovered && this.hovered == Some(slot) {
+                    this.hovered = None;
+                    cx.notify();
+                }
+            }))
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                let _ = activate.send(OverlayCommand::Activate { session_id, slot });
+                window.remove_window();
+            });
+        Some(if selected {
+            element
+                .with_animation(
+                    ("ring-slot-hover", slot.index()),
+                    hover,
+                    move |el, delta| {
+                        let size = SLOT_SIZE + SLOT_HOVER_GROW * delta;
+                        let adjust = (size - SLOT_SIZE) / 2.0;
+                        el.left(px(left - adjust))
+                            .top(px(top - adjust))
+                            .size(px(size))
+                    },
+                )
+                .into_any_element()
+        } else {
+            element.into_any_element()
+        })
     }
 }
 
@@ -160,60 +179,137 @@ impl Render for RingView {
             .filter_map(|slot| self.slot_element(slot, cx))
             .collect::<Vec<_>>();
 
-        div()
-            .id("ring-root")
+        let ring = div()
             .relative()
             .size_full()
-            .child(
-                div()
-                    .absolute()
-                    .left(px(18.0))
-                    .top(px(18.0))
-                    .size(px(WINDOW_SIZE - 36.0))
-                    .rounded_full()
-                    .bg(PANEL)
-                    .shadow_lg(),
-            )
+            .bg(transparent_black())
+            .child(enter_halo())
+            .child(panel_disc())
             .children(slots)
-            .child(
-                div()
-                    .id("ring-cancel")
-                    .absolute()
-                    .left(px(WINDOW_SIZE / 2.0 - 24.0))
-                    .top(px(WINDOW_SIZE / 2.0 - 24.0))
-                    .size(px(48.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .bg(CANCEL_RESTING)
-                    .text_color(CANCEL_GLYPH)
-                    .cursor_pointer()
-                    .child(svg().path(RING_CANCEL_ICON).size(px(20.0)).flex_none())
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        let _ = center_commands.send(OverlayCommand::Cancel { session_id });
-                        window.remove_window();
-                    }),
-            )
-            .when_some(hovered_label, |ring, label| {
-                ring.child(
-                    div()
-                        .absolute()
-                        .left(px(WINDOW_SIZE / 2.0 - 80.0))
-                        .top(px(WINDOW_SIZE / 2.0 + 34.0))
-                        .w(px(160.0))
-                        .text_center()
-                        .text_sm()
-                        .text_color(LABEL)
-                        .child(label),
-                )
-            })
+            .child(cancel_control(session_id, center_commands))
+            .when_some(hovered_label, |ring, label| ring.child(slot_label(label)))
+            .with_animation(
+                "ring-enter",
+                Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+                Styled::opacity,
+            );
+
+        div()
+            .id("ring-root")
+            .size_full()
+            .bg(transparent_black())
             .on_click(move |_, window, _| {
                 let _ = root_commands.send(OverlayCommand::Cancel { session_id });
                 window.remove_window();
             })
+            .child(ring)
     }
+}
+
+fn enter_halo() -> impl IntoElement {
+    let mut fill = color::accent();
+    fill.a = 0.32;
+    div().absolute().rounded_full().bg(fill).with_animation(
+        "ring-halo",
+        Animation::new(Duration::from_millis(320)).with_easing(ease_out_quint()),
+        |el, delta| {
+            let size = (WINDOW_SIZE - 8.0) * (0.52 + 0.58 * delta);
+            let inset = (WINDOW_SIZE - size) / 2.0;
+            el.left(px(inset))
+                .top(px(inset))
+                .size(px(size))
+                .opacity(((1.0 - delta) * 0.85).clamp(0.0, 1.0))
+        },
+    )
+}
+
+fn panel_disc() -> impl IntoElement {
+    let mut ring = color::accent_at_lightness(0.58);
+    ring.a = 0.55;
+    div()
+        .absolute()
+        .rounded_full()
+        .bg(PANEL)
+        .border_2()
+        .border_color(ring)
+        .with_animation(
+            "ring-panel",
+            Animation::new(Duration::from_millis(320)).with_easing(ease_out_back),
+            |el, delta| {
+                let size = PANEL_DIAMETER * (0.58 + 0.42 * delta);
+                let inset = (WINDOW_SIZE - size) / 2.0;
+                el.left(px(inset)).top(px(inset)).size(px(size))
+            },
+        )
+}
+
+fn cancel_control(
+    session_id: u64,
+    commands: mpsc::UnboundedSender<OverlayCommand>,
+) -> impl IntoElement {
+    div()
+        .id("ring-cancel")
+        .absolute()
+        .left(px(WINDOW_SIZE / 2.0 - 24.0))
+        .top(px(WINDOW_SIZE / 2.0 - 24.0))
+        .size(px(48.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(CANCEL_RESTING)
+        .text_color(CANCEL_GLYPH)
+        .cursor_pointer()
+        .hover(|cancel| cancel.bg(neutral(0.30, 0.98)).text_color(GLYPH))
+        .active(|cancel| cancel.opacity(0.78))
+        .child(svg().path(RING_CANCEL_ICON).size(px(20.0)).flex_none())
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            let _ = commands.send(OverlayCommand::Cancel { session_id });
+            window.remove_window();
+        })
+}
+
+fn slot_label(label: SharedString) -> impl IntoElement {
+    div()
+        .absolute()
+        .left(px(WINDOW_SIZE / 2.0 - 80.0))
+        .top(px(WINDOW_SIZE / 2.0 + 34.0))
+        .w(px(160.0))
+        .text_center()
+        .text_sm()
+        .text_color(LABEL)
+        .child(label)
+        .with_animation(
+            "ring-label",
+            Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
+            Styled::opacity,
+        )
+}
+
+/// Overshoots slightly past 1 then settles - the branded ring pop.
+fn ease_out_back(t: f32) -> f32 {
+    const C1: f32 = 1.70158;
+    const C3: f32 = C1 + 1.0;
+    1.0 + C3 * (t - 1.0).powi(3) + C1 * (t - 1.0).powi(2)
+}
+
+/// Convert a physical screen point into GPUI logical pixels at `scale`.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "screen coordinates fit in f32; GPUI window bounds are f32 pixels"
+)]
+fn physical_cursor_to_logical(x: f64, y: f64, scale: f64) -> Point<Pixels> {
+    let scale = scale.max(f64::EPSILON);
+    point(px((x / scale) as f32), px((y / scale) as f32))
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "native cursor coordinates are screen-sized and exactly usable as GPUI f32 pixels"
+)]
+fn cursor_in_gpui_space(cursor: &openlogi_hook::CursorPosition) -> Point<Pixels> {
+    point(px(cursor.x as f32), px(cursor.y as f32))
 }
 
 #[expect(
@@ -223,33 +319,36 @@ impl Render for RingView {
 pub(crate) fn ring_window_options(cx: &mut gpui::App) -> WindowOptions {
     let cursor = openlogi_hook::cursor_position();
     let size = Size::new(px(WINDOW_SIZE), px(WINDOW_SIZE));
-    // GPUI window bounds are display-relative (`display.bounds()` zeroes every
-    // origin) while the hook reports the cursor in global coordinates, so the
-    // cursor's display must be resolved natively and the cursor translated into
-    // that display's space. Feeding the global point straight into the clamp
-    // pins a ring triggered on a secondary display to the primary one's edge.
+    // macOS: GPUI zeroes every display origin, so the hook's global point has
+    // to be translated into that display's space via CoreGraphics.
+    // Windows: GPUI bounds are already global logical pixels, while
+    // GetCursorPos is physical - divide by the monitor DPI or the ring
+    // appears down and to the right of the cursor.
     let native_display = cursor
         .as_ref()
         .and_then(|cursor| platform::display_containing(cursor.x, cursor.y));
-    let (display_id, center, display_bounds) =
-        if let (Some(cursor), Some(display)) = (&cursor, native_display) {
-            (
-                Some(gpui::DisplayId::from(display.id)),
-                point(
-                    px((cursor.x - display.origin.0) as f32),
-                    px((cursor.y - display.origin.1) as f32),
-                ),
-                Some(Bounds::new(
-                    Point::default(),
-                    Size::new(px(display.size.0 as f32), px(display.size.1 as f32)),
-                )),
-            )
-        } else {
-            // No cursor or no native lookup (non-macOS): GPUI's own display
-            // list, centering on the display when the cursor is unknown.
-            let cursor_point = cursor
-                .as_ref()
-                .map(|cursor| point(px(cursor.x as f32), px(cursor.y as f32)));
+    let (display_id, center, display_bounds) = match (cursor.as_ref(), native_display) {
+        (Some(cursor), Some(display)) if cfg!(target_os = "macos") => (
+            Some(gpui::DisplayId::from(display.id)),
+            point(
+                px((cursor.x - display.origin.0) as f32),
+                px((cursor.y - display.origin.1) as f32),
+            ),
+            Some(Bounds::new(
+                Point::default(),
+                Size::new(px(display.size.0 as f32), px(display.size.1 as f32)),
+            )),
+        ),
+        (Some(cursor), Some(display)) => (
+            Some(gpui::DisplayId::from(display.id)),
+            physical_cursor_to_logical(cursor.x, cursor.y, display.scale),
+            Some(Bounds::new(
+                point(px(display.origin.0 as f32), px(display.origin.1 as f32)),
+                Size::new(px(display.size.0 as f32), px(display.size.1 as f32)),
+            )),
+        ),
+        _ => {
+            let cursor_point = cursor.as_ref().map(cursor_in_gpui_space);
             let display = cursor_point
                 .and_then(|cursor| {
                     cx.displays()
@@ -262,7 +361,8 @@ pub(crate) fn ring_window_options(cx: &mut gpui::App) -> WindowOptions {
                 .unwrap_or_default();
             let bounds = display.as_ref().map(|display| display.bounds());
             (display.map(|display| display.id()), center, bounds)
-        };
+        }
+    };
     let desired_origin = point(center.x - size.width / 2.0, center.y - size.height / 2.0);
     let origin = display_bounds.map_or(desired_origin, |display_bounds| {
         clamp_window_origin(desired_origin, size, display_bounds)
@@ -322,5 +422,24 @@ mod tests {
             clamp_window_origin(desired, Size::new(px(400.0), px(400.0)), display),
             desired
         );
+    }
+
+    #[test]
+    fn physical_cursor_converts_through_display_scale() {
+        assert_eq!(
+            physical_cursor_to_logical(1500.0, 900.0, 1.5),
+            point(px(1000.0), px(600.0))
+        );
+        assert_eq!(
+            physical_cursor_to_logical(960.0, 540.0, 1.0),
+            point(px(960.0), px(540.0))
+        );
+    }
+
+    #[test]
+    fn ease_out_back_starts_at_zero_and_settles_at_one() {
+        assert!((ease_out_back(0.0)).abs() < 0.001);
+        assert!((ease_out_back(1.0) - 1.0).abs() < f32::EPSILON);
+        assert!(ease_out_back(0.7) > 1.0);
     }
 }
