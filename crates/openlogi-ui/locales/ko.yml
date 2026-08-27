@@ -423,6 +423,8 @@ _version: 1
 "Open application": "앱 열기"
 "Icon": "아이콘"
 "Use action icon": "동작 아이콘 사용"
+"Name": "이름"
+"Leave blank to use the action name.": "비워 두면 동작 이름을 사용합니다."
 "Folder": "폴더"
 "File": "파일"
 "Globe": "지구본"

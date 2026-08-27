@@ -423,6 +423,8 @@ _version: 1
 "Open application": "Abrir aplicação"
 "Icon": "Ícone"
 "Use action icon": "Usar ícone da ação"
+"Name": "Nome"
+"Leave blank to use the action name.": "Deixe em branco para usar o nome da ação."
 "Folder": "Pasta"
 "File": "Ficheiro"
 "Globe": "Globo"

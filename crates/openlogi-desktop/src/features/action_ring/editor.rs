@@ -1,7 +1,7 @@
 //! Categorized action, shortcut, path, and icon editor for one ring slot.
 
 use gpui::{
-    Entity, InteractiveElement, IntoElement, ParentElement, Role, ScrollHandle,
+    Entity, InteractiveElement, IntoElement, ParentElement, Role, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled, div, prelude::FluentBuilder as _, px, rgb, svg,
 };
 use gpui_component::{
@@ -25,15 +25,23 @@ pub(super) fn action_library(
     current: Option<&ActionRingEntry>,
     application_input: &Entity<InputState>,
     shortcut_input: &Entity<InputState>,
+    label_input: &Entity<InputState>,
     library_scroll: &ScrollHandle,
     pal: Palette,
 ) -> impl IntoElement {
     let current_action = current.map(ActionRingEntry::action).cloned();
-    let current_label = current_action
-        .as_ref()
-        .map_or_else(|| tr!("Empty slot"), localized_action_label);
+    let current_label = current.map_or_else(
+        || tr!("Empty slot"),
+        |entry| {
+            entry.custom_label().map_or_else(
+                || localized_action_label(entry.action()),
+                |label| SharedString::from(label.to_string()),
+            )
+        },
+    );
 
     v_flex()
+        .id(("ring-slot-library", slot.index()))
         .flex_1()
         .min_w(px(280.0))
         .max_w(px(320.0))
@@ -73,23 +81,30 @@ pub(super) fn action_library(
             v_flex()
                 .p_1p5()
                 .when_some(current_action.as_ref(), |library, action| {
-                    library.child(icon_editor(
-                        slot,
-                        action,
-                        current.and_then(ActionRingEntry::custom_icon),
-                        pal,
-                    ))
+                    library
+                        .child(icon_editor(
+                            slot,
+                            action,
+                            current.and_then(ActionRingEntry::custom_icon),
+                            pal,
+                        ))
+                        .child(label_editor(slot, label_input, pal))
                 })
                 .child(shortcut_editor(slot, shortcut_input, pal))
                 .child(path_editor(slot, application_input, pal))
                 .children(action_sections(slot, current_action.as_ref(), pal)),
             library_scroll,
+            slot,
         ))
 }
 
-fn action_rows_scroller(content: impl IntoElement, scroll: &ScrollHandle) -> impl IntoElement {
+fn action_rows_scroller(
+    content: impl IntoElement,
+    scroll: &ScrollHandle,
+    slot: ActionRingSlot,
+) -> impl IntoElement {
     div()
-        .id("ring-action-library")
+        .id(("ring-action-library", slot.index()))
         .flex_1()
         .min_h_0()
         .track_scroll(scroll)
@@ -135,6 +150,18 @@ fn icon_editor(
                     }),
             ),
         )
+}
+
+fn label_editor(
+    slot: ActionRingSlot,
+    input: &Entity<InputState>,
+    pal: Palette,
+) -> impl IntoElement {
+    v_flex()
+        .id(("ring-slot-name", slot.index()))
+        .gap_1()
+        .child(editor_section(tr!("Name"), pal))
+        .child(control_input(input).cleanable(true))
 }
 
 fn icon_button(
@@ -305,6 +332,18 @@ fn commit_icon(slot: ActionRingSlot, icon: Option<ActionRingIcon>, cx: &mut gpui
     });
 }
 
+pub(super) fn commit_label(slot: ActionRingSlot, label: String, cx: &mut gpui::App) {
+    AppState::update(cx, |state, cx| {
+        let key = state.current_record().map(DeviceRecord::device_key);
+        if !state.commit_action_ring_label(slot, Some(label)) {
+            return;
+        }
+        if let Some(key) = key {
+            cx.emit(StateEvent::BindingsChanged(key));
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::{
@@ -332,6 +371,7 @@ mod tests {
                         .child(v_flex().h(px(100.0)).child(action_rows_scroller(
                             div().h(px(240.0)),
                             &self.sidebar_scroll,
+                            ActionRingSlot::Top,
                         )))
                         .child(div().h(px(200.0))),
                 )

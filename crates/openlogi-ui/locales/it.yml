@@ -423,6 +423,8 @@ _version: 1
 "Open application": "Apri applicazione"
 "Icon": "Icona"
 "Use action icon": "Usa l’icona dell’azione"
+"Name": "Nome"
+"Leave blank to use the action name.": "Lascia vuoto per usare il nome dell'azione."
 "Folder": "Cartella"
 "File": "File"
 "Globe": "Globo"

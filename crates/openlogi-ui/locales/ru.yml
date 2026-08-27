@@ -423,6 +423,8 @@ _version: 1
 "Open application": "Открыть приложение"
 "Icon": "Значок"
 "Use action icon": "Использовать значок действия"
+"Name": "Название"
+"Leave blank to use the action name.": "Оставьте пустым, чтобы использовать имя действия."
 "Folder": "Папка"
 "File": "Файл"
 "Globe": "Глобус"

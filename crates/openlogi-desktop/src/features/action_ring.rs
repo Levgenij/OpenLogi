@@ -10,15 +10,18 @@ use gpui::{
 };
 use gpui_base::Button as BaseButton;
 use gpui_component::{
-    Icon, IconName, Selectable as _, button::Button, h_flex, input::InputState, tooltip::Tooltip,
-    v_flex,
+    Icon, IconName, Selectable as _, button::Button, h_flex, input::InputEvent, input::InputState,
+    tooltip::Tooltip, v_flex,
 };
-use openlogi_core::binding::{ActionRingEntry, ActionRingIcon, ActionRingLayout, ActionRingSlot};
+use openlogi_core::binding::{
+    Action, ActionRingEntry, ActionRingIcon, ActionRingLayout, ActionRingSlot,
+};
 use openlogi_ui::action_icons::RING_CANCEL_ICON;
 
 use self::action_icons::action_icon_path;
 use self::editor::action_library;
 use crate::state::{AppState, DeviceRecord, StateEvent};
+use crate::ui::action::localized_action_label;
 use crate::ui::theme::{self, Palette, Typography as _};
 
 /// Stateful Actions Ring editor. Ring configuration itself lives in
@@ -28,17 +31,23 @@ pub struct ActionRingPanel {
     selected_slot: ActionRingSlot,
     application_input: Option<Entity<InputState>>,
     shortcut_input: Option<Entity<InputState>>,
+    label_input: Option<Entity<InputState>>,
+    label_slot: Option<ActionRingSlot>,
     library_scroll: ScrollHandle,
     #[expect(dead_code, reason = "held to keep the AppState subscription alive")]
     state_obs: Subscription,
+    label_obs: Option<Subscription>,
 }
 
 impl ActionRingPanel {
     /// Create the editor and repaint it after any config/device change.
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let state_obs = cx.subscribe(&AppState::global(cx), |_, _, event: &StateEvent, cx| {
+        let state_obs = cx.subscribe(&AppState::global(cx), |this, _, event: &StateEvent, cx| {
             let relevant = match event {
-                StateEvent::InventoryChanged | StateEvent::DeviceSelected(_) => true,
+                StateEvent::InventoryChanged | StateEvent::DeviceSelected(_) => {
+                    this.label_slot = None;
+                    true
+                }
                 StateEvent::BindingsChanged(key) => AppState::try_read(cx)
                     .and_then(AppState::current_record)
                     .is_some_and(|record| record.device_key() == *key),
@@ -53,9 +62,109 @@ impl ActionRingPanel {
             selected_slot: ActionRingSlot::Top,
             application_input: None,
             shortcut_input: None,
+            label_input: None,
+            label_slot: None,
             library_scroll: ScrollHandle::new(),
             state_obs,
+            label_obs: None,
         }
+    }
+
+    fn select_slot(&mut self, slot: ActionRingSlot, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_slot == slot {
+            return;
+        }
+        self.commit_pending_label(cx);
+        self.selected_slot = slot;
+        self.rebind_editors(window, cx);
+        cx.notify();
+    }
+
+    fn rebind_editors(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let entry = AppState::try_read(cx)
+            .map(AppState::current_action_ring)
+            .unwrap_or_default()
+            .default
+            .slots
+            .get(&self.selected_slot)
+            .cloned();
+        let stored = entry
+            .as_ref()
+            .and_then(ActionRingEntry::custom_label)
+            .unwrap_or("")
+            .to_string();
+        let (shortcut, path) = match entry.as_ref().map(ActionRingEntry::action) {
+            Some(Action::CustomShortcut(combo)) => (combo.rendered_label(), String::new()),
+            Some(Action::OpenApplication(target)) => (String::new(), target.path().to_string()),
+            _ => (String::new(), String::new()),
+        };
+        let input = self.replace_label_input(&stored, window, cx);
+        self.label_slot = Some(self.selected_slot);
+        self.library_scroll = ScrollHandle::new();
+        set_draft_input(self.shortcut_input.as_ref(), &shortcut, window, cx);
+        set_draft_input(self.application_input.as_ref(), &path, window, cx);
+        input
+    }
+
+    fn label_field(
+        &mut self,
+        slot: ActionRingSlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let input = match self.label_input.clone() {
+            Some(input) if self.label_slot == Some(slot) => input,
+            _ => self.rebind_editors(window, cx),
+        };
+        crate::ui::components::localize_placeholder(
+            &input,
+            tr!("Leave blank to use the action name."),
+            window,
+            cx,
+        );
+        input
+    }
+
+    fn replace_label_input(
+        &mut self,
+        stored: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        self.label_obs = None;
+        self.label_input = None;
+        let input = cx.new(|cx| {
+            let mut state =
+                InputState::new(window, cx).placeholder(tr!("Leave blank to use the action name."));
+            if !stored.is_empty() {
+                state.set_value(stored.to_string(), window, cx);
+            }
+            state
+        });
+        self.label_obs = Some(cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                let Some(slot) = this.label_slot else {
+                    return;
+                };
+                editor::commit_label(slot, input.read(cx).value().to_string(), cx);
+            }
+        }));
+        self.label_input = Some(input.clone());
+        input
+    }
+
+    fn commit_pending_label(&self, cx: &mut Context<Self>) {
+        let Some(input) = &self.label_input else {
+            return;
+        };
+        let Some(slot) = self.label_slot else {
+            return;
+        };
+        editor::commit_label(slot, input.read(cx).value().to_string(), cx);
     }
 }
 
@@ -84,6 +193,8 @@ impl Render for ActionRingPanel {
             window,
             cx,
         );
+        let current_entry = ring.default.slots.get(&self.selected_slot);
+        let label_input = self.label_field(self.selected_slot, window, cx);
         let view = cx.entity();
 
         v_flex()
@@ -111,62 +222,76 @@ impl Render for ActionRingPanel {
                     .child(ring_preview(&ring.default, self.selected_slot, &view, pal))
                     .child(action_library(
                         self.selected_slot,
-                        ring.default.slots.get(&self.selected_slot),
+                        current_entry,
                         &application_input,
                         &shortcut_input,
+                        &label_input,
                         &self.library_scroll,
                         pal,
                     )),
             )
-            .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        v_flex()
-                            .child(div().text_body().child(tr!("Actions Ring")))
-                            .child(
-                                div()
-                                    .text_caption()
-                                    .text_color(pal.text_muted)
-                                    .child(tr!("Open at the current cursor position.")),
-                            ),
-                    )
-                    .child(toggle_button(
-                        "ring-enabled",
-                        ring.enabled,
-                        |state, enabled| {
-                            state.commit_action_ring_enabled(enabled);
-                        },
-                    )),
-            )
-            .when(haptics_supported, |panel| {
-                panel.child(
-                    h_flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(
-                            v_flex()
-                                .child(div().text_body().child(tr!("Haptic feedback")))
-                                .child(
-                                    div()
-                                        .text_caption()
-                                        .text_color(pal.text_muted)
-                                        .child(tr!("Play feedback when hovering and activating.")),
-                                ),
-                        )
-                        .child(toggle_button(
-                            "ring-haptics",
-                            ring.haptics,
-                            |state, enabled| {
-                                state.commit_action_ring_haptics(enabled);
-                            },
-                        )),
-                )
-            })
+            .child(ring_settings(
+                ring.enabled,
+                ring.haptics,
+                haptics_supported,
+                pal,
+            ))
     }
+}
+
+fn ring_settings(
+    enabled: bool,
+    haptics: bool,
+    haptics_supported: bool,
+    pal: Palette,
+) -> impl IntoElement {
+    v_flex()
+        .gap_4()
+        .child(settings_toggle(
+            pal,
+            tr!("Actions Ring"),
+            tr!("Open at the current cursor position."),
+            "ring-enabled",
+            enabled,
+            |state, enabled| {
+                state.commit_action_ring_enabled(enabled);
+            },
+        ))
+        .when(haptics_supported, |column| {
+            column.child(settings_toggle(
+                pal,
+                tr!("Haptic feedback"),
+                tr!("Play feedback when hovering and activating."),
+                "ring-haptics",
+                haptics,
+                |state, enabled| {
+                    state.commit_action_ring_haptics(enabled);
+                },
+            ))
+        })
+}
+
+fn settings_toggle(
+    pal: Palette,
+    title: SharedString,
+    caption: SharedString,
+    id: &'static str,
+    enabled: bool,
+    commit: impl Fn(&mut AppState, bool) + 'static,
+) -> impl IntoElement {
+    h_flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(
+            v_flex().child(div().text_body().child(title)).child(
+                div()
+                    .text_caption()
+                    .text_color(pal.text_muted)
+                    .child(caption),
+            ),
+        )
+        .child(toggle_button(id, enabled, commit))
 }
 
 fn editor_input(
@@ -185,6 +310,33 @@ fn editor_input(
     // language switch instead of keeping the placeholder it was built with.
     crate::ui::components::localize_placeholder(&state, placeholder, window, cx);
     state
+}
+
+fn set_draft_input(
+    input: Option<&Entity<InputState>>,
+    value: &str,
+    window: &mut Window,
+    cx: &mut Context<ActionRingPanel>,
+) {
+    let Some(input) = input else {
+        return;
+    };
+    if input.read(cx).value() == value {
+        return;
+    }
+    input.update(cx, |state, cx| {
+        state.set_value(value.to_string(), window, cx);
+    });
+}
+
+fn slot_caption(entry: Option<&ActionRingEntry>) -> String {
+    match entry {
+        None => tr!("Empty slot").to_string(),
+        Some(entry) => entry.custom_label().map_or_else(
+            || localized_action_label(entry.action()).to_string(),
+            str::to_string,
+        ),
+    }
 }
 
 fn current_device_supports_haptics(cx: &Context<ActionRingPanel>) -> bool {
@@ -279,10 +431,7 @@ fn slot_button(
 ) -> impl IntoElement {
     let index = slot.index();
     let (left, top) = slot.placement(PREVIEW_SIZE, PREVIEW_RADIUS, PREVIEW_SLOT_SIZE);
-    let label = entry.map_or_else(
-        || tr!("Empty slot").to_string(),
-        |entry| rust_i18n::t!(entry.action().label()).into_owned(),
-    );
+    let label = slot_caption(entry);
     let icon_path = entry.map(|entry| {
         entry.custom_icon().map_or_else(
             || action_icon_path(entry.action()),
@@ -347,10 +496,9 @@ fn slot_button(
                     pal.control_hover
                 })
         })
-        .on_click(move |_, _, cx| {
+        .on_click(move |_, window, cx| {
             selected_view.update(cx, |panel, cx| {
-                panel.selected_slot = slot;
-                cx.notify();
+                panel.select_slot(slot, window, cx);
             });
         })
 }

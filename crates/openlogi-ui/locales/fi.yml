@@ -423,6 +423,8 @@ _version: 1
 "Open application": "Avaa sovellus"
 "Icon": "Kuvake"
 "Use action icon": "Käytä toiminnon kuvaketta"
+"Name": "Nimi"
+"Leave blank to use the action name.": "Jätä tyhjäksi käyttääksesi toiminnon nimeä."
 "Folder": "Kansio"
 "File": "Tiedosto"
 "Globe": "Maapallo"

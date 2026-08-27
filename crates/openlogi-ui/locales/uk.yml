@@ -423,6 +423,8 @@ _version: 1
 "Open application": "Відкрити програму"
 "Icon": "Піктограма"
 "Use action icon": "Використовувати піктограму дії"
+"Name": "Назва"
+"Leave blank to use the action name.": "Залиште порожнім, щоб використати назву дії."
 "Folder": "Папка"
 "File": "Файл"
 "Globe": "Глобус"

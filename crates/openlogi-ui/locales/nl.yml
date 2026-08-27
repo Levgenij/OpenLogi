@@ -423,6 +423,8 @@ _version: 1
 "Open application": "Toepassing openen"
 "Icon": "Pictogram"
 "Use action icon": "Actiepictogram gebruiken"
+"Name": "Naam"
+"Leave blank to use the action name.": "Laat leeg om de actienaam te gebruiken."
 "Folder": "Map"
 "File": "Bestand"
 "Globe": "Wereldbol"

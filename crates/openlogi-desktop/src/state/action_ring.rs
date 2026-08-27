@@ -1,6 +1,8 @@
 //! Actions Ring settings for the selected device.
 
-use openlogi_core::binding::{ActionRingConfig, ActionRingIcon, ActionRingSlot, RingAction};
+use openlogi_core::binding::{
+    ActionRingConfig, ActionRingEntry, ActionRingIcon, ActionRingSlot, RingAction,
+};
 
 use super::{AppState, DeviceRecord};
 
@@ -41,6 +43,41 @@ impl AppState {
         self.config
             .edit(|config| config.set_action_ring_icon(&key, slot, icon));
         self.persist_and_reload("Actions Ring icon");
+    }
+
+    /// Set or restore the action-derived label for one active-device ring slot.
+    ///
+    /// Returns whether the stored label actually changed.
+    pub fn commit_action_ring_label(
+        &mut self,
+        slot: ActionRingSlot,
+        label: Option<String>,
+    ) -> bool {
+        let Some(key) = self
+            .current_record()
+            .and_then(DeviceRecord::persistent_config_key)
+            .map(str::to_string)
+        else {
+            return false;
+        };
+        let current = self
+            .config
+            .action_ring(&key)
+            .default
+            .slots
+            .get(&slot)
+            .and_then(ActionRingEntry::custom_label)
+            .map(str::to_string);
+        let next = label
+            .map(|label| label.trim().to_string())
+            .filter(|label| !label.is_empty());
+        if current == next {
+            return false;
+        }
+        self.config
+            .edit(|config| config.set_action_ring_label(&key, slot, next));
+        self.persist_and_reload("Actions Ring label");
+        true
     }
 
     /// Enable or disable the active device's Actions Ring.

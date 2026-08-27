@@ -210,7 +210,9 @@ impl ActionRingEntry {
     }
 
     fn set_label(&mut self, label: Option<String>) {
-        self.label = label;
+        self.label = label
+            .map(|label| label.trim().to_string())
+            .filter(|label| !label.is_empty());
     }
 }
 
@@ -412,6 +414,21 @@ mod tests {
         let layout = ActionRingLayout::default();
         let encoded = toml::to_string(&layout).expect("could not serialize ring layout");
         assert!(!encoded.contains("label"));
+    }
+
+    #[test]
+    fn blank_custom_labels_restore_the_action_name() {
+        let mut layout = ActionRingLayout::default();
+        layout.set_label(ActionRingSlot::Top, Some("  Copy Invoice  ".into()));
+        assert_eq!(
+            layout.slots[&ActionRingSlot::Top].custom_label(),
+            Some("Copy Invoice")
+        );
+        layout.set_label(ActionRingSlot::Top, Some("   ".into()));
+        assert_eq!(layout.slots[&ActionRingSlot::Top].custom_label(), None);
+        layout.set_action(ActionRingSlot::Top, None);
+        layout.set_label(ActionRingSlot::Top, Some("Orphan".into()));
+        assert!(!layout.slots.contains_key(&ActionRingSlot::Top));
     }
 
     #[test]

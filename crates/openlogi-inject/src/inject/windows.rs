@@ -5,10 +5,11 @@ use std::mem::size_of;
 use std::sync::{LazyLock, Mutex};
 
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSEEVENTF_HWHEEL,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
-    MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC_EX, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+    MapVirtualKeyW, SendInput,
 };
 
 use openlogi_core::binding::{
@@ -24,15 +25,16 @@ const WHEEL_DELTA_F64: f64 = 120.0;
 static SCROLL_QUANTIZER: LazyLock<Mutex<ScrollQuantizer>> =
     LazyLock::new(|| Mutex::new(ScrollQuantizer::default()));
 
+const VK_C: u16 = 0x43;
 const VK_D: u16 = 0x44;
 const VK_L: u16 = 0x4C;
 const VK_S: u16 = 0x53;
 const VK_TAB: u16 = 0x09;
 const VK_LEFT: u16 = 0x25;
 const VK_RIGHT: u16 = 0x27;
-const VK_SHIFT: u16 = 0x10;
-const VK_CONTROL: u16 = 0x11;
-const VK_MENU: u16 = 0x12;
+const VK_LSHIFT: u16 = 0xA0;
+const VK_LCONTROL: u16 = 0xA2;
+const VK_LMENU: u16 = 0xA4;
 const VK_LWIN: u16 = 0x5B;
 const VK_BROWSER_BACK: u16 = 0xA6;
 const VK_BROWSER_FORWARD: u16 = 0xA7;
@@ -130,15 +132,15 @@ fn press_shortcut(shortcut: Shortcut) {
 fn dispatch_native(native: NativeAction) {
     match native {
         NativeAction::MissionControl | NativeAction::AppExpose => post_key(VK_TAB, &[VK_LWIN]),
-        NativeAction::PreviousDesktop => post_key(VK_LEFT, &[VK_LWIN, VK_CONTROL]),
-        NativeAction::NextDesktop => post_key(VK_RIGHT, &[VK_LWIN, VK_CONTROL]),
+        NativeAction::PreviousDesktop => post_key(VK_LEFT, &[VK_LWIN, VK_LCONTROL]),
+        NativeAction::NextDesktop => post_key(VK_RIGHT, &[VK_LWIN, VK_LCONTROL]),
         NativeAction::ShowDesktop => post_key(VK_D, &[VK_LWIN]),
         NativeAction::LaunchpadShow => post_key(VK_LWIN, &[]),
         NativeAction::LockScreen => post_key(VK_L, &[VK_LWIN]),
         // Win+Shift+S opens the snip overlay, which serves both full-screen
         // and region capture on Windows.
         NativeAction::Screenshot | NativeAction::CaptureRegion => {
-            post_key(VK_S, &[VK_LWIN, VK_SHIFT]);
+            post_key(VK_S, &[VK_LWIN, VK_LSHIFT]);
         }
         // Suspending reliably needs `SetSuspendState` (powrprof.dll), which
         // hibernates instead when hibernation is enabled — no clean win from
@@ -284,16 +286,16 @@ fn post_custom_shortcut(combo: &KeyCombo) {
 fn combo_modifiers(combo: &KeyCombo) -> Vec<u16> {
     let mut modifiers = Vec::new();
     if combo.has_command() {
-        modifiers.push(VK_CONTROL);
+        modifiers.push(VK_LCONTROL);
     }
     if combo.has_shift() {
-        modifiers.push(VK_SHIFT);
+        modifiers.push(VK_LSHIFT);
     }
-    if combo.has_control() && !modifiers.contains(&VK_CONTROL) {
-        modifiers.push(VK_CONTROL);
+    if combo.has_control() && !modifiers.contains(&VK_LCONTROL) {
+        modifiers.push(VK_LCONTROL);
     }
     if combo.has_option() {
-        modifiers.push(VK_MENU);
+        modifiers.push(VK_LMENU);
     }
     modifiers
 }
@@ -314,9 +316,9 @@ pub(super) fn hold_keys(keys: &[HeldKey], phase: KeyPhase) {
 
 fn held_virtual_key(key: HeldKey) -> Option<u16> {
     match key {
-        HeldKey::Control => Some(VK_CONTROL),
-        HeldKey::Shift => Some(VK_SHIFT),
-        HeldKey::Alt => Some(VK_MENU),
+        HeldKey::Control => Some(VK_LCONTROL),
+        HeldKey::Shift => Some(VK_LSHIFT),
+        HeldKey::Alt => Some(VK_LMENU),
         HeldKey::Key(usage) => {
             let key = super::hid_usage_to_windows(usage.code());
             if key.is_none() {
@@ -354,22 +356,37 @@ fn send_inputs(inputs: &[INPUT]) {
 }
 
 fn key_input(vk: u16, key_up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: key_stroke(vk, key_up),
+        },
+    }
+}
+
+fn key_stroke(vk: u16, key_up: bool) -> KEYBDINPUT {
+    let (scan, extended) = virtual_key_scan(vk);
     let mut flags = 0;
     if key_up {
         flags |= KEYEVENTF_KEYUP;
     }
-    INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                wScan: 0,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
     }
+    KEYBDINPUT {
+        wVk: vk,
+        wScan: scan,
+        dwFlags: flags,
+        time: 0,
+        dwExtraInfo: usize::try_from(super::SYNTHETIC_EVENT_USER_DATA).unwrap_or(0),
+    }
+}
+
+fn virtual_key_scan(vk: u16) -> (u16, bool) {
+    // SAFETY: `MAPVK_VK_TO_VSC_EX` is a pure table lookup; `vk` is a Win32 virtual-key.
+    let mapped = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
+    let scan = u16::try_from(mapped & 0xFF).unwrap_or(0);
+    (scan, mapped & 0xFF00 != 0)
 }
 
 fn mouse_input(flags: u32, data: i32) -> INPUT {
@@ -391,8 +408,12 @@ fn mouse_input(flags: u32, data: i32) -> INPUT {
 #[cfg(test)]
 mod tests {
     use openlogi_core::binding::Shortcut;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP};
 
-    use super::{VK_BROWSER_BACK, VK_BROWSER_FORWARD, combo};
+    use super::{
+        VK_BROWSER_BACK, VK_BROWSER_FORWARD, VK_C, VK_LCONTROL, VK_LEFT, combo, combo_modifiers,
+        key_stroke,
+    };
 
     /// Pin a handful of representative `Shortcut -> KeyCombo` rows so an
     /// edit to the table can't silently change what Ctrl+C sends.
@@ -441,5 +462,33 @@ mod tests {
                 "{shortcut:?} table entry has no Windows virtual-key mapping"
             );
         }
+    }
+
+    /// Overlay tools skip vk-only strokes. Pin vk+scan, left modifiers, and
+    /// extended arrows so SendInput looks like a physical key.
+    #[test]
+    fn key_stroke_looks_like_a_physical_key() {
+        let letter = key_stroke(VK_C, false);
+        assert_eq!(letter.wVk, VK_C);
+        assert_ne!(letter.wScan, 0, "scan code 0 is the synthetic-only tell");
+        assert_eq!(letter.dwFlags, 0);
+        assert_eq!(
+            letter.dwExtraInfo,
+            usize::try_from(crate::SYNTHETIC_EVENT_USER_DATA).unwrap()
+        );
+
+        let arrow_down = key_stroke(VK_LEFT, false);
+        assert_ne!(arrow_down.wScan, 0);
+        assert_eq!(arrow_down.dwFlags, KEYEVENTF_EXTENDEDKEY);
+
+        let arrow_up = key_stroke(VK_LEFT, true);
+        assert_eq!(arrow_up.dwFlags, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP);
+    }
+
+    #[test]
+    fn combo_modifiers_use_left_control() {
+        let chord = combo(Shortcut::Copy)
+            .unwrap_or_else(|vk| panic!("Copy should be a chord, not raw vk {vk:#x}"));
+        assert_eq!(combo_modifiers(&chord), vec![VK_LCONTROL]);
     }
 }

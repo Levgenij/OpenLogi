@@ -423,6 +423,8 @@ _version: 1
 "Open application": "Öppna program"
 "Icon": "Ikon"
 "Use action icon": "Använd åtgärdsikon"
+"Name": "Namn"
+"Leave blank to use the action name.": "Lämna tomt för att använda åtgärdsnamnet."
 "Folder": "Mapp"
 "File": "Fil"
 "Globe": "Jordglob"

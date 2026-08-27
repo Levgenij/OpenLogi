@@ -423,6 +423,8 @@ _version: 1
 "Open application": "アプリケーションを開く"
 "Icon": "アイコン"
 "Use action icon": "アクションのアイコンを使用"
+"Name": "名前"
+"Leave blank to use the action name.": "空欄のままにするとアクション名を使います。"
 "Folder": "フォルダ"
 "File": "ファイル"
 "Globe": "地球"

@@ -423,6 +423,8 @@ _version: 1
 "Open application": "Åbn program"
 "Icon": "Ikon"
 "Use action icon": "Brug handlingsikon"
+"Name": "Navn"
+"Leave blank to use the action name.": "Lad feltet stå tomt for at bruge handlingsnavnet."
 "Folder": "Mappe"
 "File": "Fil"
 "Globe": "Globus"

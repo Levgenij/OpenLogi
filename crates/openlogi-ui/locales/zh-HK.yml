@@ -423,6 +423,8 @@ _version: 1
 "Open application": "開啟應用程式"
 "Icon": "圖示"
 "Use action icon": "使用動作圖示"
+"Name": "名稱"
+"Leave blank to use the action name.": "留空則使用動作名稱。"
 "Folder": "資料夾"
 "File": "檔案"
 "Globe": "地球"

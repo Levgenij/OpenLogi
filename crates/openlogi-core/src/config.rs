@@ -668,6 +668,21 @@ impl Config {
             .set_icon(slot, icon);
     }
 
+    /// Set or restore the action-derived label for one default ring slot.
+    pub fn set_action_ring_label(
+        &mut self,
+        device_key: &str,
+        slot: ActionRingSlot,
+        label: Option<String>,
+    ) {
+        self.devices
+            .entry(device_key.to_string())
+            .or_default()
+            .action_ring
+            .default
+            .set_label(slot, label);
+    }
+
     /// HID++ config key of the active device, if any.
     #[must_use]
     pub fn selected_device(&self) -> Option<&str> {

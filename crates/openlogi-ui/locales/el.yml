@@ -423,6 +423,8 @@ _version: 1
 "Open application": "Άνοιγμα εφαρμογής"
 "Icon": "Εικονίδιο"
 "Use action icon": "Χρήση εικονιδίου ενέργειας"
+"Name": "Όνομα"
+"Leave blank to use the action name.": "Αφήστε κενό για να χρησιμοποιηθεί το όνομα της ενέργειας."
 "Folder": "Φάκελος"
 "File": "Αρχείο"
 "Globe": "Υδρόγειος"

@@ -422,6 +422,8 @@ _version: 1
 "Open application": "Uygulama aç"
 "Icon": "Simge"
 "Use action icon": "Eylem simgesini kullan"
+"Name": "Ad"
+"Leave blank to use the action name.": "Eylem adını kullanmak için boş bırakın."
 "Folder": "Klasör"
 "File": "Dosya"
 "Globe": "Küre"

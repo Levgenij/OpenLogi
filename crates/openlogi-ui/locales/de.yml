@@ -423,6 +423,8 @@ _version: 1
 "Open application": "Anwendung öffnen"
 "Icon": "Symbol"
 "Use action icon": "Aktionssymbol verwenden"
+"Name": "Name"
+"Leave blank to use the action name.": "Leer lassen, um den Aktionsnamen zu verwenden."
 "Folder": "Ordner"
 "File": "Datei"
 "Globe": "Globus"
