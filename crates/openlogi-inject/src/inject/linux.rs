@@ -453,14 +453,15 @@ pub(super) fn device_node() -> Option<std::path::PathBuf> {
     None
 }
 
-/// Convert a [`KeyCombo`] modifier bitmask
-/// to the evdev keys to hold.
+/// Convert a [`KeyCombo`] modifier bitmask to the evdev keys to hold.
 ///
-/// macOS Cmd (`MOD_CMD`) and Ctrl (`MOD_CTRL`) both map to `KEY_LEFTCTRL`;
-/// the bitwise-OR check deduplicates them so at most one Ctrl is pushed.
-/// Order is canonical: Ctrl → Shift → Alt.
+/// Cmd maps to `KEY_LEFTCTRL`; Win/Super/Meta maps to `KEY_LEFTMETA`.
+/// Cmd+Ctrl still emit one Ctrl.
 fn modifiers_to_keycodes(combo: &openlogi_core::binding::KeyCombo) -> Vec<KeyCode> {
     let mut modifiers = Vec::new();
+    if combo.has_win() {
+        modifiers.push(KeyCode::KEY_LEFTMETA);
+    }
     if combo.has_command() || combo.has_control() {
         modifiers.push(KeyCode::KEY_LEFTCTRL);
     }
@@ -478,6 +479,7 @@ fn held_keycode(key: HeldKey) -> Option<KeyCode> {
         HeldKey::Control => Some(KeyCode::KEY_LEFTCTRL),
         HeldKey::Shift => Some(KeyCode::KEY_LEFTSHIFT),
         HeldKey::Alt => Some(KeyCode::KEY_LEFTALT),
+        HeldKey::Win => Some(KeyCode::KEY_LEFTMETA),
         HeldKey::Key(usage) => {
             let key = hid_usage_to_linux(usage.code());
             if key.is_none() {
@@ -751,6 +753,17 @@ mod tests {
                 KeyCode::KEY_LEFTSHIFT,
                 KeyCode::KEY_LEFTALT
             ]
+        );
+    }
+
+    #[test]
+    fn modifiers_map_win_to_leftmeta() {
+        let combo = "Win+Shift+T"
+            .parse::<KeyCombo>()
+            .expect("a valid shortcut must parse");
+        assert_eq!(
+            modifiers_to_keycodes(&combo),
+            vec![KeyCode::KEY_LEFTMETA, KeyCode::KEY_LEFTSHIFT]
         );
     }
 

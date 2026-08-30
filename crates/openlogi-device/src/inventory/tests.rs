@@ -312,6 +312,40 @@ fn channel_cache_retires_and_defers_reopen_until_a_later_tick() {
 }
 
 #[test]
+fn channel_cache_evict_active_allows_same_tick_replacement() {
+    let mut cache = ChannelCache::<u8, Arc<()>>::default();
+    cache.insert(1, Arc::new(()));
+
+    assert!(cache.evict_active(&1).is_some());
+    assert!(cache.get(&1).is_none());
+    assert!(
+        cache.prepare_open(&1, |_| false),
+        "evicting without retiring must not defer the replacement open"
+    );
+    cache.insert(1, Arc::new(()));
+    assert!(cache.get(&1).is_some());
+}
+
+#[test]
+fn channel_cache_retire_all_active_defers_reopen_until_holders_drop() {
+    let mut cache = ChannelCache::<u8, Arc<()>>::default();
+    cache.insert(1, Arc::new(()));
+    cache.insert(2, Arc::new(()));
+    assert!(cache.retire_node(&2).is_some());
+
+    let retired = cache.retire_all_active();
+    assert_eq!(retired.len(), 1);
+    assert_eq!(retired[0], 1);
+    assert!(cache.get(&1).is_none());
+    assert!(cache.is_retiring(&1));
+    assert!(cache.is_retiring(&2));
+    assert!(
+        !cache.prepare_open(&1, |_| false),
+        "wake must not reopen while the old channel is still retiring"
+    );
+}
+
+#[test]
 fn absent_channels_retire_and_quiescent_absent_retirement_is_reaped() {
     let mut cache = ChannelCache::<u8, Arc<()>>::default();
     cache.insert(1, Arc::new(()));

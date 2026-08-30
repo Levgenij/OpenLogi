@@ -28,7 +28,9 @@ use openlogi_core::binding::ButtonId;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
-use super::gesture::{CaptureChannel, CapturedInput, GestureError, enumerate_controls, restore};
+use super::gesture::{
+    CaptureChannel, CapturedInput, GestureError, HID_IO_BUDGET, enumerate_controls, restore,
+};
 use crate::ChannelRegistry;
 use crate::SharedChannel;
 use crate::backend::HidBackend;
@@ -197,10 +199,20 @@ async fn run_keyboard_capture_session_on(
     if let Ok(mut slot) = channel_slot.write() {
         *slot = None;
     }
-    for &cid in diverted.keys() {
-        restore(
-            rc.set_cid_reporting(cid, false, false).await,
-            "keyboard key",
+    if tokio::time::timeout(HID_IO_BUDGET, async {
+        for &cid in diverted.keys() {
+            restore(
+                rc.set_cid_reporting(cid, false, false).await,
+                "keyboard key",
+            );
+        }
+    })
+    .await
+    .is_err()
+    {
+        debug!(
+            index = device_index,
+            "keyboard restore timed out - skipping remaining restores"
         );
     }
     debug!(index = device_index, "keyboard key capture stopped");

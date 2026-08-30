@@ -43,8 +43,9 @@ pub use haptic::{
 pub use hidpp::feature::haptic_feedback::HapticWaveform;
 pub use hires_wheel::{
     ScrollReportingTarget, ScrollResolution, ScrollWheelMode, get_scroll_wheel_mode,
-    get_scroll_wheel_mode_on, set_scroll_inversion, set_scroll_inversion_on, set_scroll_resolution,
-    set_scroll_resolution_on, set_scroll_wheel_mode, set_scroll_wheel_mode_on,
+    get_scroll_wheel_mode_on, replace_scroll_wheel_mode_on, set_scroll_inversion,
+    set_scroll_inversion_on, set_scroll_resolution, set_scroll_resolution_on,
+    set_scroll_wheel_mode, set_scroll_wheel_mode_on,
 };
 pub use lighting::{
     LightingMethod, set_keyboard_color, set_keyboard_color_on, set_keyboard_color_with,

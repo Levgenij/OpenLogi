@@ -1,7 +1,15 @@
 #[cfg(target_os = "windows")]
+use std::future::Future;
+#[cfg(target_os = "windows")]
+use std::panic::AssertUnwindSafe;
+#[cfg(target_os = "windows")]
+use std::pin::Pin;
+#[cfg(target_os = "windows")]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "windows")]
-use std::{error::Error, io};
+use std::task::{Context, Poll};
+#[cfg(target_os = "windows")]
+use std::{error::Error, io, time::Duration};
 
 #[cfg(target_os = "windows")]
 use async_hid::{AsyncHidRead, AsyncHidWrite, DeviceInfo, DeviceReader, DeviceWriter};
@@ -16,7 +24,7 @@ use hidpp::{
 #[cfg(target_os = "windows")]
 use tokio::sync::Mutex;
 #[cfg(target_os = "windows")]
-use tracing::debug;
+use tracing::{debug, warn};
 
 #[cfg(target_os = "windows")]
 use super::windows_hid::NativeHidWriter;
@@ -45,6 +53,36 @@ struct HidEndpoint {
     reader: Mutex<DeviceReader>,
     writer: Mutex<DeviceWriter>,
     native_writer: Option<NativeHidWriter>,
+    /// Set when a write panics or times out. The async-hid `IoBuffer` then has
+    /// a stuck OVERLAPPED op; calling `write_output_report` again asserts.
+    writer_dead: AtomicBool,
+}
+
+#[cfg(target_os = "windows")]
+const WRITE_BUDGET: Duration = Duration::from_secs(2);
+
+/// Poll `inner` under `catch_unwind`. async-hid's win32 writer panics instead
+/// of returning when a leftover OVERLAPPED write is still pending.
+#[cfg(target_os = "windows")]
+struct CatchUnwindFut<F> {
+    inner: F,
+}
+
+#[cfg(target_os = "windows")]
+impl<F: Future> Future for CatchUnwindFut<F> {
+    type Output = std::thread::Result<F::Output>;
+
+    #[expect(unsafe_code, reason = "pin projection of the one inner future field")]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: `CatchUnwindFut` only contains `inner`; projecting the pin
+        // to that field does not move it.
+        let inner = unsafe { self.map_unchecked_mut(|this| &mut this.inner) };
+        match std::panic::catch_unwind(AssertUnwindSafe(|| inner.poll(cx))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(value)) => Poll::Ready(Ok(value)),
+            Err(panic) => Poll::Ready(Err(panic)),
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -54,34 +92,95 @@ impl HidEndpoint {
             reader: Mutex::new(reader),
             writer: Mutex::new(writer),
             native_writer: NativeHidWriter::new(info),
+            writer_dead: AtomicBool::new(false),
         }
     }
 
     async fn write_report(&self, src: &[u8]) -> Result<usize, Box<dyn Error + Send + Sync>> {
+        if self.writer_dead.load(Ordering::Acquire) {
+            return Err(Box::new(async_hid::HidError::Disconnected));
+        }
         let mut writer = self.writer.lock().await;
-        if let Err(e) = writer.write_output_report(src).await {
-            // The native fallback works around async-hid write quirks on a
-            // *live* device; reopening a device that is gone can only fail, and
-            // its `NativeWriteError` would replace the typed `Disconnected`
-            // that `is_permanent_disconnect` needs to retire the channel.
-            if matches!(e, async_hid::HidError::Disconnected) {
-                return Err(Box::new(e));
+        match tokio::time::timeout(
+            WRITE_BUDGET,
+            CatchUnwindFut {
+                inner: writer.write_output_report(src),
+            },
+        )
+        .await
+        {
+            Ok(Ok(Ok(()))) => Ok(src.len()),
+            Ok(Ok(Err(async_hid::HidError::Disconnected))) => {
+                self.writer_dead.store(true, Ordering::Release);
+                Err(Box::new(async_hid::HidError::Disconnected))
             }
-
-            if let Some(native_writer) = &self.native_writer {
+            Ok(Err(_)) => {
+                // async-hid panics (`I/O operation already pending`) when a
+                // leftover OVERLAPPED write from before sleep fails and it
+                // still tries to start another. Never touch this writer again.
+                self.writer_dead.store(true, Ordering::Release);
+                warn!(
+                    report_id = format_args!("{:#04x}", src.first().copied().unwrap_or_default()),
+                    "async-hid output report write panicked; retiring this HID writer"
+                );
+                Err(Box::new(async_hid::HidError::Disconnected))
+            }
+            Err(_) => {
+                // Hung OVERLAPPED I/O after sleep. Dropping the future leaves
+                // `pending` set, so this writer must not be reused.
+                self.writer_dead.store(true, Ordering::Release);
+                debug!(
+                    report_id = format_args!("{:#04x}", src.first().copied().unwrap_or_default()),
+                    len = src.len(),
+                    "async-hid output report write timed out"
+                );
+                Err(Box::new(async_hid::HidError::Disconnected))
+            }
+            Ok(Ok(Err(e))) => {
+                // The native fallback works around async-hid write quirks on a
+                // *live* device; reopening a device that is gone can only fail, and
+                // its `NativeWriteError` would replace the typed `Disconnected`
+                // that `is_permanent_disconnect` needs to retire the channel.
+                let Some(native_writer) = &self.native_writer else {
+                    return Err(Box::new(e));
+                };
                 debug!(
                     error = %e,
                     report_id = format_args!("{:#04x}", src.first().copied().unwrap_or_default()),
                     len = src.len(),
                     "async-hid output report write failed; trying native Windows HID fallback"
                 );
-                native_writer.write_report(src)?;
-                return Ok(src.len());
+                write_native_report(native_writer, src).await
             }
-
-            return Err(Box::new(e));
         }
-        Ok(src.len())
+    }
+}
+
+/// `WriteFile` on a current-thread tokio runtime stalls every HID++ timeout
+/// on that thread; run it on the blocking pool and bound the wait. A timeout
+/// is treated as disconnect so the enumerator reopens the node.
+///
+/// ponytail: `spawn_blocking` cannot cancel `WriteFile`. A late completion
+/// can still land on the handle this call opened after we have marked the
+/// channel disconnected. Eviction + reopen is the upgrade if that split
+/// ever shows up in the wild.
+#[cfg(target_os = "windows")]
+async fn write_native_report(
+    native_writer: &NativeHidWriter,
+    src: &[u8],
+) -> Result<usize, Box<dyn Error + Send + Sync>> {
+    let native_writer = native_writer.clone();
+    let report = src.to_vec();
+    match tokio::time::timeout(
+        WRITE_BUDGET,
+        tokio::task::spawn_blocking(move || native_writer.write_report(&report)),
+    )
+    .await
+    {
+        Ok(Ok(Ok(()))) => Ok(src.len()),
+        Ok(Ok(Err(e))) => Err(Box::new(e)),
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => Err(Box::new(async_hid::HidError::Disconnected)),
     }
 }
 

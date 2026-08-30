@@ -120,7 +120,7 @@ pub async fn set_scroll_resolution(
 ) -> Result<ScrollWheelMode, WriteError> {
     let index = route.device_index();
     with_route(backend, route, move |channel| async move {
-        change_wheel_mode_on_channel(&channel, index, Some(resolution), None, false).await
+        change_wheel_mode_on_channel(&channel, index, Some(resolution), None, false, false).await
     })
     .await
 }
@@ -135,6 +135,7 @@ pub async fn set_scroll_resolution_on(
         shared.device_index(),
         Some(resolution),
         None,
+        false,
         false,
     )
     .await
@@ -152,7 +153,15 @@ pub async fn set_scroll_wheel_mode(
 ) -> Result<ScrollWheelMode, WriteError> {
     let index = route.device_index();
     with_route(backend, route, move |channel| async move {
-        change_wheel_mode_on_channel(&channel, index, Some(resolution), Some(inverted), true).await
+        change_wheel_mode_on_channel(
+            &channel,
+            index,
+            Some(resolution),
+            Some(inverted),
+            true,
+            false,
+        )
+        .await
     })
     .await
 }
@@ -168,6 +177,26 @@ pub async fn set_scroll_wheel_mode_on(
         shared.device_index(),
         Some(resolution),
         Some(inverted),
+        true,
+        false,
+    )
+    .await
+}
+
+/// Re-apply wheel mode on an already-open channel, even when a read of the
+/// current mode matches. After a host sleep that read can echo pre-reset
+/// firmware RAM and skip the write that would restore inversion.
+pub async fn replace_scroll_wheel_mode_on(
+    shared: &SharedChannel,
+    resolution: Option<ScrollResolution>,
+    inverted: Option<bool>,
+) -> Result<ScrollWheelMode, WriteError> {
+    change_wheel_mode_on_channel(
+        shared.channel(),
+        shared.device_index(),
+        resolution,
+        inverted,
+        inverted.is_some(),
         true,
     )
     .await
@@ -187,7 +216,7 @@ pub async fn set_scroll_inversion(
 ) -> Result<(), WriteError> {
     let index = route.device_index();
     with_route(backend, route, move |channel| async move {
-        change_wheel_mode_on_channel(&channel, index, None, Some(inverted), true)
+        change_wheel_mode_on_channel(&channel, index, None, Some(inverted), true, false)
             .await
             .map(|_| ())
     })
@@ -206,6 +235,7 @@ pub async fn set_scroll_inversion_on(
         None,
         Some(inverted),
         true,
+        false,
     )
     .await
     .map(|_| ())
@@ -217,6 +247,7 @@ async fn change_wheel_mode_on_channel(
     resolution: Option<ScrollResolution>,
     inverted: Option<bool>,
     require_invert_support: bool,
+    force: bool,
 ) -> Result<ScrollWheelMode, WriteError> {
     let mut device = open_device(channel, index).await?;
     let feature = open_feature::<HiResWheelFeature>(&mut device).await?;
@@ -233,7 +264,7 @@ async fn change_wheel_mode_on_channel(
 
     let current = read_mode(&feature).await?;
     let desired = desired_mode(current, resolution, inverted);
-    if current == desired {
+    if skip_unchanged_wheel_write(force, current == desired) {
         debug!(index, ?desired, "wheel mode already set; skipping");
         return Ok(current);
     }
@@ -267,6 +298,10 @@ async fn read_mode(feature: &HiResWheelFeature) -> Result<ScrollWheelMode, Write
         classify_hidpp_error(error, HidppOperation::ReadWheelMode, HiResWheelFeature::ID)
     })?;
     mode.try_into()
+}
+
+fn skip_unchanged_wheel_write(force: bool, unchanged: bool) -> bool {
+    !force && unchanged
 }
 
 fn desired_mode(
@@ -389,6 +424,13 @@ mod tests {
             target: ScrollReportingTarget::Diverted,
         };
         assert_eq!(desired_mode(current, None, Some(false)), current);
+    }
+
+    #[test]
+    fn wake_reapply_does_not_skip_when_the_read_still_matches() {
+        assert!(skip_unchanged_wheel_write(false, true));
+        assert!(!skip_unchanged_wheel_write(true, true));
+        assert!(!skip_unchanged_wheel_write(false, false));
     }
 
     #[test]

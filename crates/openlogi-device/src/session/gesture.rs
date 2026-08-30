@@ -18,6 +18,7 @@
 //! defaults (click bound, rotation rebound, or sensitivity changed).
 
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::Duration;
 
 use hidpp::{channel::HidppChannel, device::Device, protocol::v20};
 use openlogi_core::binding::{ButtonId, GestureDirection, SwipeAccumulator};
@@ -34,7 +35,13 @@ use crate::thumbwheel::{self, Thumbwheel, WheelResolution};
 
 /// How often the capture session pings its device to prove the channel still
 /// delivers input reports. Cheap: one HID++ round-trip per interval.
-const LIVENESS_PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(20);
+const LIVENESS_PING_INTERVAL: Duration = Duration::from_secs(20);
+
+/// Bound on a post-sleep HID++ restore or liveness ping. A zombie handle after
+/// host sleep can hang in OVERLAPPED I/O (or a native write) until the process
+/// restarts; the replacement session re-arms the same diverts, so abandoning a
+/// stuck restore is the correct recovery.
+pub(crate) const HID_IO_BUDGET: Duration = Duration::from_secs(2);
 
 /// Consecutive all-silent pings after which the capture channel is declared
 /// dead. Two, so one ping lost to transient receiver congestion (which does
@@ -196,7 +203,7 @@ pub async fn run_capture_session(
     route: DeviceRoute,
     spec: CaptureSpec,
     sink: mpsc::UnboundedSender<CapturedInput>,
-    shutdown: oneshot::Receiver<()>,
+    shutdown: oneshot::Receiver<CaptureStop>,
     channel_slot: CaptureChannel,
 ) -> Result<(), GestureError> {
     let chan = open_route_channel(backend, &route)
@@ -265,38 +272,7 @@ pub async fn run_capture_session(
     // — is gone (a sleeping/unreachable device still gets us an error *reply*,
     // which proves delivery and resets the count). Exiting lets the manager
     // re-arm on a fresh channel.
-    let root = <hidpp::feature::root::RootFeature as hidpp::feature::CreatableFeature>::new(
-        Arc::clone(&chan),
-        device_index,
-        0,
-    );
-    let mut shutdown = std::pin::pin!(shutdown);
-    let mut silent_pings = 0u8;
-    let channel_dead = loop {
-        tokio::select! {
-            _ = &mut shutdown => break false,
-            () = tokio::time::sleep(LIVENESS_PING_INTERVAL) => {
-                match root.ping(0x5a).await {
-                    Err(v20::Hidpp20Error::Channel(
-                        hidpp::channel::ChannelError::Timeout
-                        | hidpp::channel::ChannelError::NoResponse,
-                    )) => {
-                        silent_pings = silent_pings.saturating_add(1);
-                        if silent_pings >= LIVENESS_PING_STRIKES {
-                            warn!(
-                                index = device_index,
-                                "capture channel stopped delivering — restarting session on a fresh channel"
-                            );
-                            break true;
-                        }
-                    }
-                    // Any reply — pong, feature error, unreachable-device
-                    // error — proves the channel still delivers.
-                    _ => silent_pings = 0,
-                }
-            }
-        }
-    };
+    let channel_dead = watch_capture_liveness(&chan, device_index, shutdown).await;
 
     drop(listener);
     // The slot is one last-writer-wins cell shared by every session, so a
@@ -317,10 +293,61 @@ pub async fn run_capture_session(
         // anyway; leave the device state for it.
         debug!(index = device_index, "skipping disarm on a dead channel");
     } else {
-        armed.disarm().await;
+        disarm_with_budget(&armed, device_index).await;
     }
     debug!(index = device_index, "control capture stopped");
     Ok(())
+}
+
+/// Returns `true` when the channel stopped delivering and the session should
+/// skip restore writes so a replacement can re-arm.
+async fn watch_capture_liveness(
+    chan: &Arc<HidppChannel>,
+    device_index: u8,
+    shutdown: oneshot::Receiver<CaptureStop>,
+) -> bool {
+    let root = <hidpp::feature::root::RootFeature as hidpp::feature::CreatableFeature>::new(
+        Arc::clone(chan),
+        device_index,
+        0,
+    );
+    let mut shutdown = std::pin::pin!(shutdown);
+    let mut silent_pings = 0u8;
+    loop {
+        tokio::select! {
+            reason = &mut shutdown => {
+                return match reason {
+                    Ok(CaptureStop::Revoked) | Err(_) => true,
+                    Ok(CaptureStop::Graceful) => false,
+                };
+            }
+            () = tokio::time::sleep(LIVENESS_PING_INTERVAL) => {
+                match tokio::time::timeout(HID_IO_BUDGET, root.ping(0x5a)).await {
+                    Err(_) => {
+                        warn!(
+                            index = device_index,
+                            "capture ping timed out - restarting session on a fresh channel"
+                        );
+                        return true;
+                    }
+                    Ok(Err(v20::Hidpp20Error::Channel(
+                        hidpp::channel::ChannelError::Timeout
+                        | hidpp::channel::ChannelError::NoResponse,
+                    ))) => {
+                        silent_pings = silent_pings.saturating_add(1);
+                        if silent_pings >= LIVENESS_PING_STRIKES {
+                            warn!(
+                                index = device_index,
+                                "capture channel stopped delivering — restarting session on a fresh channel"
+                            );
+                            return true;
+                        }
+                    }
+                    Ok(_) => silent_pings = 0,
+                }
+            }
+        }
+    }
 }
 
 /// The single input one diverted thumb-wheel report stands for, if any.
@@ -354,7 +381,8 @@ fn thumbwheel_input(
         .then_some(CapturedInput::ButtonPulse(ButtonId::Thumbwheel))
 }
 
-/// Reason-aware capture: maps stop reasons onto a unit oneshot shutdown.
+/// Reason-aware capture: divert the bool-era gesture button (and optionally the
+/// thumb wheel) until `shutdown` resolves.
 pub async fn run_capture_session_with_stop_reason(
     backend: &dyn HidBackend,
     route: DeviceRoute,
@@ -364,11 +392,6 @@ pub async fn run_capture_session_with_stop_reason(
     shutdown: oneshot::Receiver<CaptureStop>,
     channel_slot: CaptureChannel,
 ) -> Result<(), GestureError> {
-    let (tx, rx) = oneshot::channel();
-    tokio::spawn(async move {
-        let _ = shutdown.await;
-        let _ = tx.send(());
-    });
     let spec = CaptureSpec {
         capture_thumbwheel,
         // The bool-era API only ever meant the dedicated gesture button; the
@@ -379,7 +402,7 @@ pub async fn run_capture_session_with_stop_reason(
             .collect(),
         divert_buttons: Vec::new(),
     };
-    run_capture_session(backend, route, spec, sink, rx, channel_slot).await
+    run_capture_session(backend, route, spec, sink, shutdown, channel_slot).await
 }
 
 /// The set of controls a session has diverted, kept so they can be handed back
@@ -407,6 +430,18 @@ struct ArmedControls {
 struct ArmedCid {
     cid: u16,
     original: reprog_controls::CidReporting,
+}
+
+async fn disarm_with_budget(armed: &ArmedControls, index: u8) {
+    if tokio::time::timeout(HID_IO_BUDGET, armed.disarm())
+        .await
+        .is_err()
+    {
+        debug!(
+            index,
+            "disarm timed out - leaving restores for a later session"
+        );
+    }
 }
 
 impl ArmedControls {
@@ -443,7 +478,7 @@ async fn arm_controls(
         .map_err(|_| GestureError::DeviceUnreachable(slot))?;
     let mut armed = ArmedControls::default();
     if let Err(error) = arm_controls_into(&device, chan, slot, spec, &mut armed).await {
-        armed.disarm().await;
+        disarm_with_budget(&armed, slot).await;
         return Err(error);
     }
     if armed.gesture_cids.is_empty()

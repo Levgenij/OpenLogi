@@ -436,15 +436,29 @@ impl Orchestrator {
         // sighting, a replug (new route), a wake from device sleep
         // (offline→online), or — via the
         // flag — a system wake where none of those are observable.
-        let reapply_all = std::mem::take(&mut self.reapply_all_next_refresh);
+        let reapply_all = self.reapply_all_next_refresh;
         let next_current = pick_current(&devices, self.config.selected_device());
         let rearm_capture = any_device_needs_capture_rearm(&self.devices, &devices, reapply_all);
         let followup = std::mem::take(&mut self.reapply_followup);
         let (targets, next_followup) =
             plan_reapply(&self.devices, &devices, &followup, reapply_all);
         self.reapply_followup = next_followup;
-        for idx in targets {
+        for &idx in &targets {
             self.reapply_volatile_settings(&devices[idx]);
+        }
+        // A wake can invalidate HID channels before this snapshot has replacements
+        // published; keep the flag until a target actually resolves so invert /
+        // divert writes are not spent on a zombie handle and then forgotten.
+        if reapply_all {
+            let resolved = targets.iter().any(|&idx| {
+                devices[idx]
+                    .route
+                    .as_ref()
+                    .is_some_and(|route| self.shared.channel_registry.lookup(route).is_some())
+            });
+            if resolved {
+                self.reapply_all_next_refresh = false;
+            }
         }
         let changed = next_current != self.current
             || devices.len() != self.devices.len()
@@ -485,6 +499,16 @@ impl Orchestrator {
     /// already online), so the per-device transition triggers never fire.
     pub fn reapply_volatile_on_next_refresh(&mut self) {
         self.reapply_all_next_refresh = true;
+        // Capture still holds the pre-sleep channel. Bump generation now so
+        // the manager stops that session (skipping restore writes) before the
+        // next enumerate tries to open a replacement.
+        let generation = self
+            .shared
+            .capture_rearm_generation
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        debug!(generation, "system wake - requesting capture re-arm");
+        self.publish_device_runtime();
     }
 
     /// Push the persisted volatile settings (lighting, sensor DPI, SmartShift,

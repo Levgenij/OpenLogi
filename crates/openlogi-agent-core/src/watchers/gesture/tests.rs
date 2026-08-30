@@ -148,3 +148,21 @@ fn wheel_configuration_changes_invalidate_the_capture_epoch() {
         "sensitivity changes must not reuse an old action threshold or cooldown"
     );
 }
+
+#[test]
+fn rearm_of_the_same_route_skips_restore_writes() {
+    let current = SessionTarget::for_plan(&crate::capture_plan::plan_for_device(
+        &openlogi_core::config::Config::default(),
+        "mouse-a",
+        route(),
+        None,
+        0,
+    ));
+    let mut want = current.clone();
+    want.rearm_generation = 1;
+    assert_eq!(
+        capture_stop_reason(Some(&want), &current),
+        CaptureStop::Revoked
+    );
+    assert_eq!(capture_stop_reason(None, &current), CaptureStop::Graceful);
+}

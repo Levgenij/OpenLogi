@@ -10,7 +10,8 @@ const MOD_COMMAND: u8 = 1 << 0;
 const MOD_SHIFT: u8 = 1 << 1;
 const MOD_CONTROL: u8 = 1 << 2;
 const MOD_OPTION: u8 = 1 << 3;
-const ALL_MODIFIERS: u8 = MOD_COMMAND | MOD_SHIFT | MOD_CONTROL | MOD_OPTION;
+const MOD_WIN: u8 = 1 << 4;
+const ALL_MODIFIERS: u8 = MOD_COMMAND | MOD_SHIFT | MOD_CONTROL | MOD_OPTION | MOD_WIN;
 
 /// USB HID keyboard usage supported by custom shortcuts.
 ///
@@ -92,7 +93,8 @@ const fn validate_keyboard_usage(value: &u8) -> Result<(), KeyboardUsageError> {
 /// A platform-neutral keyboard chord.
 ///
 /// Human-readable formats store the canonical text chord; binary IPC stores
-/// validated modifier bits and a USB HID usage.
+/// validated modifier bits and a USB HID usage. `Cmd` is Command (Ctrl on
+/// Windows/Linux). `Win` / `Super` / `Meta` is the Windows/Super key.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KeyCombo {
     modifiers: u8,
@@ -167,7 +169,8 @@ impl KeyCombo {
         self.key
     }
 
-    /// Whether the chord includes Command/Meta (the cross-platform primary modifier).
+    /// Whether the chord includes Command (⌘). On Windows and Linux this
+    /// still injects as Ctrl, so `Cmd+C` stays Copy.
     #[must_use]
     pub const fn has_command(&self) -> bool {
         self.modifiers & MOD_COMMAND != 0
@@ -191,10 +194,19 @@ impl KeyCombo {
         self.modifiers & MOD_OPTION != 0
     }
 
+    /// Whether the chord includes Win/Super/Meta.
+    #[must_use]
+    pub const fn has_win(&self) -> bool {
+        self.modifiers & MOD_WIN != 0
+    }
+
     /// Canonical user-facing chord label.
     #[must_use]
     pub fn rendered_label(&self) -> String {
         let mut parts = Vec::new();
+        if self.has_win() {
+            parts.push("Win".to_string());
+        }
         if self.has_command() {
             parts.push("Cmd".to_string());
         }
@@ -266,7 +278,8 @@ impl FromStr for KeyCombo {
 
 fn parse_modifier(token: &str) -> Option<u8> {
     match token.to_ascii_lowercase().as_str() {
-        "cmd" | "command" | "meta" | "win" => Some(MOD_COMMAND),
+        "cmd" | "command" => Some(MOD_COMMAND),
+        "win" | "super" | "meta" => Some(MOD_WIN),
         "shift" => Some(MOD_SHIFT),
         "ctrl" | "control" => Some(MOD_CONTROL),
         "alt" | "option" => Some(MOD_OPTION),
@@ -347,6 +360,24 @@ mod tests {
         assert!(combo.has_option());
         assert_eq!(combo.key().code(), 0x50);
         assert_eq!(combo.rendered_label(), "Ctrl+Alt+Left");
+    }
+
+    #[test]
+    fn win_is_distinct_from_command() {
+        let combo = "Win+Shift+T"
+            .parse::<KeyCombo>()
+            .expect("valid shortcut failed");
+        assert!(combo.has_win());
+        assert!(combo.has_shift());
+        assert!(!combo.has_command());
+        assert_eq!(combo.key().code(), 0x17);
+        assert_eq!(combo.rendered_label(), "Win+Shift+T");
+
+        let aliased = "Super+T"
+            .parse::<KeyCombo>()
+            .expect("valid shortcut failed");
+        assert!(aliased.has_win());
+        assert_eq!(aliased.rendered_label(), "Win+T");
     }
 
     #[test]

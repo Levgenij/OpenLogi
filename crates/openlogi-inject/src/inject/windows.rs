@@ -71,8 +71,8 @@ const XBUTTON2: i32 = 2;
 
 /// Windows implementation: classify `action` into an [`Effect`] and
 /// synthesise events via `SendInput`. macOS window-manager actions map to
-/// their Windows equivalents; `CustomShortcut` maps macOS `kVK_*` codes to
-/// Windows virtual-key codes (Cmd → Ctrl).
+/// their Windows equivalents; `CustomShortcut` maps HID usages to Windows
+/// virtual-key codes (`Cmd` → Ctrl, `Win` → Win).
 pub(super) fn execute(action: &Action) {
     match action.effect() {
         Effect::None => {}
@@ -312,6 +312,9 @@ fn post_custom_shortcut(combo: &KeyCombo) {
 
 fn combo_modifiers(combo: &KeyCombo) -> Vec<u16> {
     let mut modifiers = Vec::new();
+    if combo.has_win() {
+        modifiers.push(VK_LWIN);
+    }
     if combo.has_command() {
         modifiers.push(VK_LCONTROL);
     }
@@ -348,6 +351,7 @@ fn held_virtual_key(key: HeldKey) -> Option<u16> {
         HeldKey::Control => Some(VK_LCONTROL),
         HeldKey::Shift => Some(VK_LSHIFT),
         HeldKey::Alt => Some(VK_LMENU),
+        HeldKey::Win => Some(VK_LWIN),
         HeldKey::Key(usage) => {
             let key = super::hid_usage_to_windows(usage.code());
             if key.is_none() {
@@ -489,8 +493,8 @@ mod tests {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP};
 
     use super::{
-        VK_BROWSER_BACK, VK_BROWSER_FORWARD, VK_LCONTROL, VK_LEFT, combo, combo_modifiers,
-        key_stroke,
+        VK_BROWSER_BACK, VK_BROWSER_FORWARD, VK_LCONTROL, VK_LEFT, VK_LSHIFT, VK_LWIN, combo,
+        combo_modifiers, key_stroke,
     };
 
     /// Pin a handful of representative `Shortcut -> KeyCombo` rows so an
@@ -568,5 +572,11 @@ mod tests {
         let chord = combo(Shortcut::Copy)
             .unwrap_or_else(|vk| panic!("Copy should be a chord, not raw vk {vk:#x}"));
         assert_eq!(combo_modifiers(&chord), vec![VK_LCONTROL]);
+    }
+
+    #[test]
+    fn combo_modifiers_win_uses_left_win() {
+        let chord = "Win+Shift+T".parse().expect("Win+Shift+T should parse");
+        assert_eq!(combo_modifiers(&chord), vec![VK_LWIN, VK_LSHIFT]);
     }
 }

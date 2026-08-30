@@ -368,7 +368,7 @@ fn held_modifier_flags(modifiers: HeldModifiers) -> CGEventFlags {
 
 fn combo_flags(combo: &KeyCombo) -> CGEventFlags {
     let mut flags = CGEventFlags::CGEventFlagNull;
-    if combo.has_command() {
+    if combo.has_command() || combo.has_win() {
         flags |= CGEventFlags::CGEventFlagCommand;
     }
     if combo.has_shift() {
@@ -431,10 +431,18 @@ fn hid_usage_to_macos(usage: u8) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use core_graphics::event::CGEventFlags;
-    use openlogi_core::binding::Shortcut;
+    use openlogi_core::binding::{KeyCombo, Shortcut};
 
-    use super::{combo, held_key_event, hid_usage_to_macos};
+    use super::{combo, combo_flags, held_key_event, hid_usage_to_macos};
     use crate::inject::{HeldKey, HeldModifiers, KeyPhase};
+
+    #[test]
+    fn combo_flags_win_shares_command() {
+        let win: KeyCombo = "Win+A".parse().expect("Win+A should parse");
+        let cmd: KeyCombo = "Cmd+A".parse().expect("Cmd+A should parse");
+        assert_eq!(combo_flags(&win), combo_flags(&cmd));
+        assert!(combo_flags(&win).contains(CGEventFlags::CGEventFlagCommand));
+    }
 
     #[test]
     fn hid_usages_map_to_macos_virtual_keys() {

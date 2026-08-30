@@ -12,6 +12,9 @@
 //! the hotplug stream is unavailable).
 
 use std::collections::{BTreeMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -45,6 +48,18 @@ const HOTPLUG_SETTLE: Duration = Duration::from_millis(400);
 /// already have.
 const WAKE_GAP: Duration = Duration::from_mins(1);
 
+/// Whether this tick should drop cached HID++ channels and re-apply volatile
+/// settings: a native resume epoch advanced, or the wall clock jumped far past
+/// the polling period.
+fn tick_is_wake(
+    elapsed: Result<Duration, std::time::SystemTimeError>,
+    period: Duration,
+    resume_epoch: u64,
+    last_resume_epoch: u64,
+) -> bool {
+    resume_epoch != last_resume_epoch || elapsed.is_ok_and(|elapsed| elapsed > period + WAKE_GAP)
+}
+
 /// What the watcher tells the agent.
 #[derive(Debug)]
 pub enum InventoryEvent {
@@ -63,11 +78,13 @@ pub enum InventoryEvent {
     /// starting" any longer; without this the GUI would show its scanning
     /// state forever on a broken HID backend.
     Unavailable,
-    /// The wall clock jumped far past the polling period — the system almost
-    /// certainly slept and woke. Devices may have power-cycled while their
-    /// set/route/online state looks unchanged across the gap, so the agent
-    /// re-applies volatile settings on the next snapshot (#189). Detected by
-    /// wall clock because the monotonic clock pauses during sleep on macOS.
+    /// The wall clock jumped far past the polling period, or a native resume
+    /// epoch advanced - the system almost certainly slept and woke. Devices may
+    /// have power-cycled while their set/route/online state looks unchanged
+    /// across the gap, so the agent re-applies volatile settings on the next
+    /// snapshot (#189). Detected by wall clock because the monotonic clock
+    /// pauses during sleep on macOS; native notifications cover short sleeps
+    /// that gap misses.
     SystemWake,
 }
 
@@ -224,7 +241,7 @@ impl WatchState {
 /// `Unavailable` too.
 #[must_use]
 pub fn spawn(period: Duration) -> mpsc::UnboundedReceiver<InventoryEvent> {
-    spawn_inner(period, None)
+    spawn_inner(period, None, None)
 }
 
 /// Spawn the persistent watcher and publish its inventory-owned HID++ channels
@@ -234,12 +251,24 @@ pub fn spawn_with_registry(
     period: Duration,
     registry: ChannelRegistry,
 ) -> mpsc::UnboundedReceiver<InventoryEvent> {
-    spawn_inner(period, Some(registry))
+    spawn_inner(period, Some(registry), None)
+}
+
+/// [`spawn_with_registry`] plus a native suspend/resume epoch so short sleeps
+/// that the wall-clock gap misses still drop zombie HID handles.
+#[must_use]
+pub fn spawn_with_registry_and_resume(
+    period: Duration,
+    registry: ChannelRegistry,
+    resume_epoch: Arc<AtomicU64>,
+) -> mpsc::UnboundedReceiver<InventoryEvent> {
+    spawn_inner(period, Some(registry), Some(resume_epoch))
 }
 
 fn spawn_inner(
     period: Duration,
     registry: Option<ChannelRegistry>,
+    resume_epoch: Option<Arc<AtomicU64>>,
 ) -> mpsc::UnboundedReceiver<InventoryEvent> {
     let (tx, rx) = mpsc::unbounded_channel();
     let worker_tx = tx.clone();
@@ -267,6 +296,7 @@ fn spawn_inner(
             }
             let mut state = WatchState::default();
             let mut last_tick = SystemTime::now();
+            let mut last_resume_epoch = 0;
             // `block_on` installs runtime context so a backend that registers an
             // `AsyncFd` (Linux udev) fails as a catchable `Err`, not a panic that
             // would take down the whole watcher thread.
@@ -281,24 +311,24 @@ fn spawn_inner(
                 // A tick arriving far past its period means the system slept;
                 // `duration_since` errs when the clock stepped backwards, in
                 // which case there is nothing to conclude — just re-anchor.
+                // Native resume notifications cover the sleeps that gap misses.
                 let now = SystemTime::now();
-                if let Ok(elapsed) = now.duration_since(last_tick)
-                    && elapsed > period + WAKE_GAP
-                {
-                    info!(?elapsed, "wall-clock gap — assuming a system wake");
-                    if worker_tx.send(InventoryEvent::SystemWake).is_err() {
-                        return;
-                    }
+                let resume_epoch_now = resume_epoch
+                    .as_ref()
+                    .map_or(0, |epoch| epoch.load(Ordering::Relaxed));
+                if !consume_wake(
+                    &mut enumerator,
+                    &worker_tx,
+                    now.duration_since(last_tick),
+                    period,
+                    resume_epoch_now,
+                    last_resume_epoch,
+                ) {
+                    return;
                 }
+                last_resume_epoch = resume_epoch_now;
                 last_tick = now;
-                let event = match rt.block_on(enumerator.enumerate()) {
-                    Ok(inventories) => {
-                        let standalone = rt.block_on(openlogi_hid::enumerate_standalone());
-                        let open_failures = enumerator.open_failures_last_tick();
-                        Some(state.classify_parts(inventories, standalone, open_failures))
-                    }
-                    Err(error) => state.classify(Err(error)),
-                };
+                let event = enumerate_tick(&rt, &mut enumerator, &mut state);
                 if let Some(event) = event
                     && worker_tx.send(event).is_err()
                 {
@@ -350,14 +380,78 @@ fn spawn_inner(
     rx
 }
 
+/// Drop cached HID handles when this tick is a system wake. Returns `false`
+/// when the agent dropped the event receiver and the watcher should exit.
+fn consume_wake(
+    enumerator: &mut openlogi_hid::Enumerator,
+    tx: &mpsc::UnboundedSender<InventoryEvent>,
+    elapsed: Result<Duration, std::time::SystemTimeError>,
+    period: Duration,
+    resume_epoch: u64,
+    last_resume_epoch: u64,
+) -> bool {
+    let elapsed_for_log = elapsed.as_ref().ok().copied();
+    if !tick_is_wake(elapsed, period, resume_epoch, last_resume_epoch) {
+        return true;
+    }
+    info!(
+        elapsed = ?elapsed_for_log,
+        resume_epoch,
+        "system wake — retiring cached HID++ channels"
+    );
+    enumerator.invalidate_channels();
+    tx.send(InventoryEvent::SystemWake).is_ok()
+}
+
+fn enumerate_tick(
+    rt: &tokio::runtime::Runtime,
+    enumerator: &mut openlogi_hid::Enumerator,
+    state: &mut WatchState,
+) -> Option<InventoryEvent> {
+    match catch_unwind(AssertUnwindSafe(|| rt.block_on(enumerator.enumerate()))) {
+        Ok(Ok(inventories)) => {
+            let standalone = rt.block_on(openlogi_hid::enumerate_standalone());
+            let open_failures = enumerator.open_failures_last_tick();
+            Some(state.classify_parts(inventories, standalone, open_failures))
+        }
+        Ok(Err(error)) => state.classify(Err(error)),
+        Err(_) => {
+            warn!("HID enumerate panicked (stale Windows HID I/O); keeping last snapshot");
+            state.classify(Err(openlogi_hid::InventoryError::Hid(
+                openlogi_hid::BackendError::Disconnected,
+            )))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
+    use std::time::Duration;
 
     use openlogi_core::device::{DeviceKind, RawDeviceAddress, StandaloneDevice};
     use openlogi_hid::{BackendError, InventoryError};
 
-    use super::{INITIAL_FAILURE_LIMIT, InventoryEvent, WatchState};
+    use super::{INITIAL_FAILURE_LIMIT, InventoryEvent, WAKE_GAP, WatchState, tick_is_wake};
+
+    #[test]
+    fn native_resume_epoch_is_a_wake_even_without_a_wall_clock_gap() {
+        let period = Duration::from_secs(2);
+        assert!(tick_is_wake(Ok(period), period, 1, 0));
+        assert!(!tick_is_wake(Ok(period), period, 0, 0));
+    }
+
+    #[test]
+    fn wall_clock_gap_is_a_wake_without_a_resume_epoch() {
+        let period = Duration::from_secs(2);
+        assert!(tick_is_wake(
+            Ok(period + WAKE_GAP + Duration::from_secs(1)),
+            period,
+            0,
+            0
+        ));
+        assert!(!tick_is_wake(Ok(period), period, 0, 0));
+    }
 
     /// A transport-level enumerate failure — what the watcher's `Err` arm now
     /// sees (a partial per-node read is replayed by the hid ledger as `Ok`).

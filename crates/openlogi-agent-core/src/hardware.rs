@@ -299,7 +299,9 @@ pub fn reapply_mouse_volatile_in_background(
             let _lease = receiver_access.acquire_for_io().await;
             if resolution.is_some() || inverted.is_some() {
                 let result = tokio::time::timeout(WRITE_BUDGET, async {
-                    apply_wheel_mode(&shared, resolution, inverted).await
+                    openlogi_hid::replace_scroll_wheel_mode_on(&shared, resolution, inverted)
+                        .await
+                        .map(|_| ())
                 })
                 .await;
                 log_wheel_result(index, resolution, inverted, result);
@@ -340,25 +342,6 @@ pub fn reapply_mouse_volatile_in_background(
             }
         });
     });
-}
-
-async fn apply_wheel_mode(
-    shared: &SharedChannel,
-    resolution: Option<ScrollResolution>,
-    inverted: Option<bool>,
-) -> Result<(), WriteError> {
-    match (resolution, inverted) {
-        (Some(resolution), Some(inverted)) => {
-            openlogi_hid::set_scroll_wheel_mode_on(shared, resolution, inverted)
-                .await
-                .map(|_| ())
-        }
-        (Some(resolution), None) => openlogi_hid::set_scroll_resolution_on(shared, resolution)
-            .await
-            .map(|_| ()),
-        (None, Some(inverted)) => openlogi_hid::set_scroll_inversion_on(shared, inverted).await,
-        (None, None) => Ok(()),
-    }
 }
 
 fn log_wheel_result(

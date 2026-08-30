@@ -100,6 +100,9 @@ DpiToggle = { short = "ShowDesktop", long = "MissionControl" }
 the chord down until the originating physical button is released, and also
 releases it if capture is interrupted, the binding becomes invalid, or the
 agent shuts down. Use it for push-to-talk and other hold-to-activate controls.
+`Cmd` is Command and injects as Ctrl on Windows and Linux, so `Cmd+C` stays
+Copy. `Win`, `Super`, or `Meta` injects the Windows/Super key
+(`Win+Shift+T`). On macOS, `Win` is treated as Command.
 
 A `{ short = ..., long = ... }` binding waits for the button's outcome instead
 of firing on press. Releasing before 500 ms fires `short`; keeping the button

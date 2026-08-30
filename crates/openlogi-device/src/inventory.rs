@@ -175,6 +175,25 @@ struct CachedChannel {
     channel: Arc<HidppChannel>,
 }
 
+/// Release a cached channel off the enumerate path. `HidppChannel::Drop` joins
+/// its read thread, and after a system sleep that join can stall on a wedged
+/// OVERLAPPED read — so non-wasm hosts drop it on a helper thread.
+fn abandon_channel(cached: CachedChannel) {
+    crate::write::clear_haptic_feature_cache_for(&cached.channel);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Err(error) = std::thread::Builder::new()
+        .name("openlogi-hid-channel-drop".into())
+        .spawn(move || drop(cached))
+    {
+        // `spawn` failed after moving `cached` into the closure, so the
+        // closure drop already released the channel on this thread.
+        warn!(
+            error = %error,
+            "could not offload HID channel drop — dropped inline"
+        );
+    }
+}
+
 struct PreparedNodes {
     active: Vec<(NodeInfo, Arc<HidppChannel>)>,
     open_failures: Vec<NodeId>,
@@ -205,6 +224,25 @@ impl<Node: Eq + Hash + Clone, Channel> ChannelCache<Node, Channel> {
     fn insert(&mut self, node: Node, channel: Channel) {
         debug_assert!(!self.retiring.contains_key(&node));
         self.active.insert(node, channel);
+    }
+
+    /// Drop the live cache entry without parking it in `retiring`, so a
+    /// replacement can be opened on this same tick. The caller is responsible
+    /// for dropping the returned channel off the enumerate path when `Drop`
+    /// might join a wedged read thread.
+    fn evict_active(&mut self, node: &Node) -> Option<Channel> {
+        self.active.remove(node)
+    }
+
+    /// Park every live channel in `retiring` so the next tick can reopen only
+    /// after other holders (capture sessions) have dropped their Arcs.
+    fn retire_all_active(&mut self) -> Vec<Node> {
+        let active = std::mem::take(&mut self.active);
+        let nodes: Vec<Node> = active.keys().cloned().collect();
+        for (node, channel) in active {
+            self.retiring.insert(node, channel);
+        }
+        nodes
     }
 
     fn retire_node(&mut self, node: &Node) -> Option<&Channel> {
@@ -450,6 +488,29 @@ impl Enumerator {
         self
     }
 
+    /// Park every cached HID++ channel so the next [`enumerate`](Self::enumerate)
+    /// opens replacements only after other holders drop. Used after a system
+    /// wake: Windows (and some USB stacks) keep the same node path enumerated
+    /// while the pre-sleep handles are dead, so route/online equality never
+    /// retires them. Force-opening a second handle on this tick, while capture
+    /// still holds the old `Arc`, splits the HID stream and trips async-hid's
+    /// "I/O operation already pending" panic.
+    pub fn invalidate_channels(&mut self) {
+        let nodes = self.channels.retire_all_active();
+        if nodes.is_empty() {
+            return;
+        }
+        warn!(
+            count = nodes.len(),
+            "retiring cached HID++ channels after a system wake"
+        );
+        if let Some(registry) = &self.registry {
+            for node in &nodes {
+                registry.remove_node(node);
+            }
+        }
+    }
+
     /// Warm-start this enumerator's immutable probe cache from `store`, and
     /// write it back there whenever its persistable content changes.
     ///
@@ -486,9 +547,32 @@ impl Enumerator {
                 retiring.push(node);
                 continue;
             }
-            if let Some(open) = self.channels.get(&node) {
-                active.push((open.info.clone(), Arc::clone(&open.channel)));
-                continue;
+            let cached = self.channels.get(&node).map(|open| {
+                (
+                    open.channel.is_connected(),
+                    open.info.clone(),
+                    Arc::clone(&open.channel),
+                )
+            });
+            match cached {
+                Some((true, info, channel)) => {
+                    active.push((info, channel));
+                    continue;
+                }
+                Some((false, info, _)) => {
+                    warn!(
+                        ?node,
+                        name = %info.name,
+                        "cached HID++ channel is disconnected — opening a replacement"
+                    );
+                    if let Some(registry) = &self.registry {
+                        registry.remove_node(&node);
+                    }
+                    if let Some(cached) = self.channels.evict_active(&node) {
+                        abandon_channel(cached);
+                    }
+                }
+                None => {}
             }
             match backend.open_hidpp(&info).await {
                 Ok(Some(channel)) => {

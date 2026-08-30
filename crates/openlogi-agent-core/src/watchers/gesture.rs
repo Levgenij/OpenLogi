@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use openlogi_core::config::ThumbwheelSensitivity;
 use openlogi_core::scroll::ScrollDelta;
-use openlogi_hid::session::gesture::{CaptureSpec, GESTURE_SOURCE_BUTTONS};
+use openlogi_hid::session::gesture::{CaptureSpec, CaptureStop, GESTURE_SOURCE_BUTTONS};
 use openlogi_hid::{CaptureChannel, CapturedInput, DeviceRoute, run_capture_session};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
@@ -154,7 +154,7 @@ struct RunningSession {
     /// Present while the session runs; taken to request a stop. `None` means
     /// the session is draining — deliberately stopped, but its task (and the
     /// control-restore writes in its teardown) may still be in flight.
-    stop: Option<oneshot::Sender<()>>,
+    stop: Option<oneshot::Sender<CaptureStop>>,
 }
 
 struct CapturedEvent {
@@ -306,7 +306,7 @@ async fn manage(
                     let keep = want.get(key).is_some_and(|target| *target == session.target);
                     if !keep && let Some(stop) = session.stop.take() {
                         input_dispatcher.cancel_session(&session.id);
-                        let _ = stop.send(());
+                        let _ = stop.send(capture_stop_reason(want.get(key), &session.target));
                     }
                 }
                 input_dispatcher.retain_devices(|key| want.contains_key(key));
@@ -357,6 +357,32 @@ async fn manage(
     }
 }
 
+/// A wake / reconnect re-arm keeps the same route and only needs a fresh
+/// divert; skip restore writes on the dying channel. A spec or device-gone
+/// stop still restores so firmware mappings come back.
+fn capture_stop_reason(want: Option<&SessionTarget>, current: &SessionTarget) -> CaptureStop {
+    match want {
+        Some(target) if target.route == current.route => CaptureStop::Revoked,
+        _ => CaptureStop::Graceful,
+    }
+}
+
+/// Report completion even if `run_capture_session` panics (Windows async-hid
+/// asserts on a leftover OVERLAPPED write after sleep). Without this the
+/// manager never rearms.
+struct ReportDoneOnDrop {
+    done: mpsc::UnboundedSender<SessionDone>,
+    session: HidppSessionId,
+}
+
+impl Drop for ReportDoneOnDrop {
+    fn drop(&mut self) {
+        let _ = self.done.send(SessionDone {
+            session: self.session.clone(),
+        });
+    }
+}
+
 /// Start one device's capture session plus its input-forwarding task, and
 /// return the manager's tracking entry for it.
 fn spawn_session(
@@ -386,6 +412,10 @@ fn spawn_session(
     let slot = Arc::clone(&channels.capture);
     tokio::spawn(async move {
         let _lease = lease;
+        let _report = ReportDoneOnDrop {
+            done,
+            session: done_id,
+        };
         let backend = openlogi_hid::host::backend();
         if let Err(e) = run_capture_session(
             &*backend,
@@ -399,9 +429,6 @@ fn spawn_session(
         {
             debug!(error = %e, "capture session ended");
         }
-        // Report completion so the manager can re-arm if this exit was
-        // unexpected rather than a deliberate stop.
-        let _ = done.send(SessionDone { session: done_id });
     });
     RunningSession {
         id,

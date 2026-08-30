@@ -32,8 +32,9 @@ mod tray;
 mod tray_windows;
 
 use std::sync::Arc;
-// Only the resume-notification flag is atomic now, and that exists on the two
-// platforms that have a native suspend/resume signal.
+use std::sync::atomic::AtomicU64;
+// The resume-notification flag exists on the two platforms that have a
+// native suspend/resume signal.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -114,15 +115,24 @@ fn main() {
         let show_in_menu_bar = config.app_settings.show_in_menu_bar;
         let app_icon = config.app_settings.app_icon;
         let resume_pending = Arc::new(AtomicBool::new(false));
+        let resume_epoch = Arc::new(AtomicU64::new(0));
         let core_resume_pending = Arc::clone(&resume_pending);
+        let core_resume_epoch = Arc::clone(&resume_epoch);
         if let Err(e) = std::thread::Builder::new()
             .name("openlogi-agent-core".into())
-            .spawn(move || runtime.block_on(run(config, core_resume_pending, uninstalled)))
+            .spawn(move || {
+                runtime.block_on(run(
+                    config,
+                    core_resume_pending,
+                    core_resume_epoch,
+                    uninstalled,
+                ))
+            })
         {
             warn!(error = %e, "could not spawn the agent core thread; exiting");
             return;
         }
-        tray::run_app_loop(show_in_menu_bar, app_icon, resume_pending);
+        tray::run_app_loop(show_in_menu_bar, app_icon, resume_pending, resume_epoch);
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -135,11 +145,18 @@ fn main() {
             // workspace observer does: the core replays volatile settings
             // when the flag is set.
             let resume_pending = Arc::new(AtomicBool::new(false));
-            resume_windows::register(Arc::clone(&resume_pending));
-            runtime.block_on(run(config, resume_pending, uninstalled));
+            let resume_epoch = Arc::new(AtomicU64::new(0));
+            resume_windows::register(resume_windows::ResumeNotify {
+                pending: Arc::clone(&resume_pending),
+                epoch: Arc::clone(&resume_epoch),
+            });
+            runtime.block_on(run(config, resume_pending, resume_epoch, uninstalled));
         }
         #[cfg(not(target_os = "windows"))]
-        runtime.block_on(run(config, uninstalled));
+        {
+            let resume_epoch = Arc::new(AtomicU64::new(0));
+            runtime.block_on(run(config, resume_epoch, uninstalled));
+        }
     }
 }
 
@@ -163,6 +180,17 @@ fn spawn_hidpp_watchers(shared: &SharedRuntime, inputs: &InputServices) {
         shared.channel_registry.clone(),
         inputs.dispatcher.clone(),
     );
+}
+
+fn spawn_inventory_rx(
+    shared: &SharedRuntime,
+    resume_epoch: Arc<AtomicU64>,
+) -> tokio::sync::mpsc::UnboundedReceiver<watchers::inventory::InventoryEvent> {
+    watchers::inventory::spawn_with_registry_and_resume(
+        Duration::from_secs(2),
+        shared.channel_registry.clone(),
+        resume_epoch,
+    )
 }
 
 struct InputServices {
@@ -453,6 +481,7 @@ async fn apply_foreground_update(
 async fn run(
     config: Config,
     #[cfg(any(target_os = "macos", target_os = "windows"))] resume_pending: Arc<AtomicBool>,
+    resume_epoch: Arc<AtomicU64>,
     mut uninstalled: tokio::sync::mpsc::UnboundedReceiver<()>,
 ) {
     // Reconcile the agent's launch-at-login autostart and clear the legacy GUI
@@ -499,10 +528,7 @@ async fn run(
     // HID++ watchers need no Accessibility permission — start them up front.
     spawn_hidpp_watchers(&shared, &inputs);
 
-    let mut inventory_rx = watchers::inventory::spawn_with_registry(
-        Duration::from_secs(2),
-        shared.channel_registry.clone(),
-    );
+    let mut inventory_rx = spawn_inventory_rx(&shared, resume_epoch);
     let mut camera_rx = watchers::camera::spawn(Duration::from_secs(1));
     let mut app_rx = watchers::foreground_app::spawn(Duration::from_secs(1));
     let mut accessibility_rx = watchers::accessibility::spawn(Duration::from_millis(1200));

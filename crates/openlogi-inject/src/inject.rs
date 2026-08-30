@@ -56,7 +56,8 @@ enum KeyPhase {
 /// One physical keyboard output shared by held chords.
 ///
 /// Logical Cmd and Ctrl are distinct on macOS. Cmd aliases Ctrl on Linux and
-/// Windows, so ownership is counted after that platform mapping is resolved.
+/// Windows; Win/Super stays a separate physical key on those hosts. Ownership
+/// is counted after that platform mapping is resolved.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum HeldKey {
@@ -65,6 +66,8 @@ enum HeldKey {
     Control,
     Shift,
     Alt,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    Win,
     Key(KeyboardUsage),
 }
 
@@ -171,9 +174,9 @@ static HELD_OUTPUT: LazyLock<Mutex<HeldOutput>> =
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn held_keys(combo: &KeyCombo) -> Vec<HeldKey> {
-    let mut keys = Vec::with_capacity(4);
+    let mut keys = Vec::with_capacity(5);
     #[cfg(target_os = "macos")]
-    if combo.has_command() {
+    if combo.has_command() || combo.has_win() {
         keys.push(HeldKey::Command);
     }
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -183,6 +186,10 @@ fn held_keys(combo: &KeyCombo) -> Vec<HeldKey> {
     #[cfg(target_os = "macos")]
     if combo.has_control() {
         keys.push(HeldKey::Control);
+    }
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if combo.has_win() {
+        keys.push(HeldKey::Win);
     }
     if combo.has_shift() {
         keys.push(HeldKey::Shift);
@@ -209,14 +216,14 @@ fn held_keys(combo: &KeyCombo) -> Vec<HeldKey> {
 /// virtual device. Mouse clicks inject `BTN_*` events. macOS-only window
 /// manager actions (`MissionControl`, `AppExpose`, `ShowDesktop`,
 /// `LaunchpadShow`) have no universal Linux equivalent and are silently
-/// skipped (debug-logged). `CustomShortcut` maps macOS `kVK_*` codes to
-/// Linux key codes; macOS Cmd maps to Ctrl.
+/// skipped (debug-logged). `CustomShortcut` maps HID usages to Linux key
+/// codes; `Cmd` maps to Ctrl and `Win` / `Super` / `Meta` maps to Super.
 ///
 /// On Windows, key and mouse events are synthesised via `SendInput`. The
 /// macOS window-manager actions map to their Windows equivalents (e.g.
-/// `MissionControl` → Win+Tab, `ShowDesktop` → Win+D); `CustomShortcut`
-/// maps macOS `kVK_*` codes to Windows virtual-key codes, with Cmd mapped to
-/// Ctrl.
+/// `MissionControl` → Win+Tab, `ShowDesktop` → Win+D). `CustomShortcut`
+/// maps HID usages to Windows virtual-key codes. `Cmd` maps to Ctrl;
+/// `Win` / `Super` / `Meta` maps to the Windows key.
 ///
 /// On other platforms a warning is logged and the function returns
 /// immediately — the binary compiles clean on all targets.
@@ -671,6 +678,40 @@ mod tests {
             HoldTransition {
                 up: vec![HeldKey::Key(old.key())],
                 down: vec![HeldKey::Key(new.key())],
+            }
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn win_and_control_are_distinct_physical_outputs() {
+        let win_a = combo("Win+A");
+        let control_b = combo("Ctrl+B");
+        let mut output = HeldOutput::default();
+
+        output.transition(None, Some(&win_a));
+        assert_eq!(
+            output.transition(None, Some(&control_b)),
+            HoldTransition {
+                up: vec![],
+                down: vec![HeldKey::Control, HeldKey::Key(control_b.key())],
+            }
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn win_shares_command_physical_output() {
+        let win_a = combo("Win+A");
+        let command_b = combo("Cmd+B");
+        let mut output = HeldOutput::default();
+
+        output.transition(None, Some(&win_a));
+        assert_eq!(
+            output.transition(None, Some(&command_b)),
+            HoldTransition {
+                up: vec![],
+                down: vec![HeldKey::Key(command_b.key())],
             }
         );
     }

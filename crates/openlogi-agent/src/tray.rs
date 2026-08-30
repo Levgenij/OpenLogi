@@ -20,7 +20,7 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
@@ -80,6 +80,7 @@ pub fn set_icon(icon: AppIcon) {
 
 struct ResumeTargetIvars {
     pending: Arc<AtomicBool>,
+    epoch: Arc<AtomicU64>,
 }
 
 define_class!(
@@ -93,14 +94,15 @@ define_class!(
     impl ResumeTarget {
         #[unsafe(method(workspaceDidResume:))]
         fn workspace_did_resume(&self, _notification: &NSNotification) {
+            self.ivars().epoch.fetch_add(1, Ordering::Relaxed);
             self.ivars().pending.store(true, Ordering::Relaxed);
         }
     }
 );
 
 impl ResumeTarget {
-    fn new(pending: Arc<AtomicBool>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(ResumeTargetIvars { pending });
+    fn new(pending: Arc<AtomicBool>, epoch: Arc<AtomicU64>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(ResumeTargetIvars { pending, epoch });
         // SAFETY: `init` initializes our freshly allocated NSObject subclass.
         unsafe { msg_send![super(this), init] }
     }
@@ -213,10 +215,13 @@ fn gui_is_running() -> bool {
 /// next launch — a no-restart live toggle would need a main-thread hop from the
 /// IPC reload path (deferred; it can't be verified headlessly).
 /// `resume_pending` forwards coalesced workspace resume notifications to that core.
+/// `resume_epoch` lets the inventory watcher drop zombie HID handles even when
+/// the wall-clock gap heuristic misses a short sleep.
 pub fn run_app_loop(
     show_in_menu_bar: bool,
     app_icon: AppIcon,
     resume_pending: Arc<AtomicBool>,
+    resume_epoch: Arc<AtomicU64>,
 ) -> ! {
     let Some(mtm) = MainThreadMarker::new() else {
         warn!("agent AppKit loop not started off the main thread — exiting");
@@ -232,7 +237,7 @@ pub fn run_app_loop(
     // Bind the status item (+ its target/menu) so they outlive `run()` — the
     // menu items only weakly reference the target. `None` when hidden.
     let _tray = show_in_menu_bar.then(|| install_status_item(mtm, app_icon));
-    let _resume_target = install_resume_observer(resume_pending);
+    let _resume_target = install_resume_observer(resume_pending, resume_epoch);
     info!(show_in_menu_bar, "agent AppKit loop started");
 
     app.run();
@@ -245,8 +250,11 @@ pub fn run_app_loop(
 
 /// Observe native resume transitions that the inventory polling-gap heuristic
 /// cannot see. The returned target must live for the AppKit loop's lifetime.
-fn install_resume_observer(pending: Arc<AtomicBool>) -> Retained<ResumeTarget> {
-    let target = ResumeTarget::new(pending);
+fn install_resume_observer(
+    pending: Arc<AtomicBool>,
+    epoch: Arc<AtomicU64>,
+) -> Retained<ResumeTarget> {
+    let target = ResumeTarget::new(pending, epoch);
     let workspace = NSWorkspace::sharedWorkspace();
     let center = workspace.notificationCenter();
     for name in resume_notification_names() {
@@ -335,7 +343,8 @@ mod tests {
     #[test]
     fn resume_notifications_are_forwarded_and_coalesced() {
         let pending = Arc::new(AtomicBool::new(false));
-        let target = install_resume_observer(Arc::clone(&pending));
+        let epoch = Arc::new(AtomicU64::new(0));
+        let target = install_resume_observer(Arc::clone(&pending), Arc::clone(&epoch));
         let workspace = NSWorkspace::sharedWorkspace();
         let center = workspace.notificationCenter();
 
@@ -345,12 +354,14 @@ mod tests {
             unsafe { center.postNotificationName_object(name, Some(&workspace)) };
             assert!(pending.swap(false, Ordering::Relaxed));
         }
+        assert_eq!(epoch.load(Ordering::Relaxed), 3);
         for name in resume_notification_names() {
             // SAFETY: Same live object and synchronous delivery as above.
             unsafe { center.postNotificationName_object(name, Some(&workspace)) };
         }
         assert!(pending.swap(false, Ordering::Relaxed));
         assert!(!pending.swap(false, Ordering::Relaxed));
+        assert_eq!(epoch.load(Ordering::Relaxed), 6);
 
         // SAFETY: This is the same live target registered with `center` above.
         unsafe { center.removeObserver(&target) };
