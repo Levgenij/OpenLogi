@@ -47,3 +47,7 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphic
 
 [lints]
 workspace = true
+
+# Ring skin: clear the square DWM fill behind the transparent ring window.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_System_LibraryLoader"] }

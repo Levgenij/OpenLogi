@@ -74,7 +74,11 @@ fn main() -> Result<()> {
                 let Some(invocation) = observed else {
                     cx.update(|cx| {
                         for handle in cx.windows() {
-                            if handle.downcast::<RingView>().is_some() {
+                            // A closing ring removes itself after its exit animation.
+                            if handle
+                                .downcast::<RingView>()
+                                .is_some_and(|view| view.read(cx).is_ok_and(|v| !v.is_closing()))
+                            {
                                 let _ = handle.update(cx, |_, window, _| window.remove_window());
                             }
                         }

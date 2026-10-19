@@ -16,6 +16,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::RingPlacement;
 
+mod chrome;
+
 impl RingPlacement {
     #[expect(
         unsafe_code,
@@ -110,7 +112,9 @@ impl RingPlacement {
             hwnd,
             self.bounds(dpi),
             SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
-        )
+        )?;
+        chrome::clear_square_fill(hwnd);
+        Ok(())
     }
 }
 

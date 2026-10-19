@@ -4,6 +4,12 @@
 //! panel centred on the cursor and clamped to its display. Wayland allows
 //! neither half of that, so there the window covers the display and the same
 //! panel is drawn at the pointer inside it.
+#![expect(
+    dead_code,
+    reason = "the stock panel stays for clean rebases; skin::skinned_panel replaces it"
+)]
+
+mod skin;
 
 use gpui::{
     Bounds, Context, Div, Hsla, InteractiveElement, IntoElement, MouseMoveEvent, ParentElement,
@@ -21,7 +27,7 @@ use tokio::sync::mpsc;
 use crate::ipc::OverlayCommand;
 use crate::session::{self, ClickAwaySession, ShowingRing};
 
-pub(crate) const WINDOW_SIZE: f32 = 360.0;
+pub(crate) const WINDOW_SIZE: f32 = 560.0;
 pub(crate) const SLOT_SIZE: f32 = 54.0;
 pub(crate) const RADIUS: f32 = 122.0;
 
@@ -71,6 +77,7 @@ pub(crate) struct RingView {
     placement: Placement,
     /// Publishes click-away identity for exactly this view's lifetime.
     _showing: ShowingRing,
+    skin: skin::Motion,
 }
 
 impl RingView {
@@ -88,6 +95,7 @@ impl RingView {
             hovered: None,
             placement,
             _showing: showing,
+            skin: skin::Motion::default(),
         }
     }
 
@@ -246,7 +254,7 @@ impl Render for RingView {
                 .absolute()
                 .left(origin.x)
                 .top(origin.y)
-                .child(self.panel(cx))
+                .child(self.skinned_panel(cx))
         });
 
         div()
@@ -339,7 +347,7 @@ mod tests {
     #[test]
     fn a_window_sized_ring_fills_its_window() {
         assert_eq!(
-            panel_origin(Placement::Window, Size::new(px(360.0), px(360.0))),
+            panel_origin(Placement::Window, Size::new(px(560.0), px(560.0))),
             Some(Point::default())
         );
     }
@@ -364,7 +372,7 @@ mod tests {
                 },
                 Size::new(px(1920.0), px(1080.0))
             ),
-            Some(point(px(720.0), px(320.0)))
+            Some(point(px(620.0), px(220.0)))
         );
     }
 
@@ -377,7 +385,7 @@ mod tests {
                 },
                 Size::new(px(1920.0), px(1080.0))
             ),
-            Some(point(px(0.0), px(720.0)))
+            Some(point(px(0.0), px(520.0)))
         );
     }
 
