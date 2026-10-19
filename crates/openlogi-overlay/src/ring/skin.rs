@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     Background, Context, Hsla, InteractiveElement, IntoElement, ParentElement, PathBuilder, Pixels,
-    Point, SharedString, StatefulInteractiveElement as _, Styled, Window, canvas, div,
-    linear_color_stop, linear_gradient, point, px, svg,
+    Point, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Window, canvas,
+    div, linear_color_stop, linear_gradient, point, px, svg,
 };
 use openlogi_core::binding::{Action, ActionRingSlot};
 use openlogi_ipc::ActionRingPresentation;
@@ -20,6 +20,9 @@ use openlogi_ui::color;
 use super::{RingView, WINDOW_SIZE};
 use crate::ipc::OverlayCommand;
 use crate::session;
+
+#[cfg(target_os = "windows")]
+mod chrome;
 
 const PILL_W: f32 = 132.0;
 const PILL_H: f32 = 34.0;
@@ -54,10 +57,16 @@ pub(crate) struct Motion {
     born: Instant,
     last_tick: Instant,
     close_started: Option<Instant>,
+    /// Whether the Windows chrome behind the HWND has been stripped yet.
+    chrome_applied: bool,
+    /// Strips that chrome as soon as native placement reports the final
+    /// bounds, before the next frame is presented.
+    _chrome_hook: Subscription,
 }
 
-impl Default for Motion {
-    fn default() -> Self {
+impl Motion {
+    /// Clocks for a ring opening now in `window`.
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<RingView>) -> Self {
         let now = Instant::now();
         Self {
             hover_t: [0.0; 8],
@@ -65,11 +74,11 @@ impl Default for Motion {
             born: now,
             last_tick: now,
             close_started: None,
+            chrome_applied: false,
+            _chrome_hook: chrome_hook(window, cx),
         }
     }
-}
 
-impl Motion {
     /// Start the exit. Returns false when the exit is already playing.
     fn begin_close(&mut self, now: Instant) -> bool {
         if self.close_started.is_some() {
@@ -108,6 +117,38 @@ impl Motion {
     fn elapsed(&self, now: Instant) -> f32 {
         now.saturating_duration_since(self.born).as_secs_f32()
     }
+
+    /// Strip the square fill behind the window, once, and only after native
+    /// placement has given it its final size: the ellipse region is taken
+    /// from the window rect, and the 1px bootstrap would clip the ring to a
+    /// point. Calls before that happens are simply skipped.
+    ///
+    /// The viewport, not `bounds()`: it is what `bounds_changed` refreshes
+    /// from the platform right before the bounds observers run.
+    #[cfg(target_os = "windows")]
+    fn apply_chrome(&mut self, window: &Window) {
+        if self.chrome_applied || window.viewport_size().width < px(WINDOW_SIZE - 1.0) {
+            return;
+        }
+        self.chrome_applied = chrome::clear_square_fill(window);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn apply_chrome(&mut self, _window: &Window) {
+        self.chrome_applied = true;
+    }
+}
+
+/// Apply the Windows chrome the moment placement resizes the window.
+///
+/// Native placement moves the HWND and then calls `bounds_changed`, which runs
+/// this before the next frame, the same point the placement code itself used
+/// to apply it. Applying it from a later render instead left the square
+/// visible on Windows 11.
+fn chrome_hook(window: &mut Window, cx: &mut Context<RingView>) -> Subscription {
+    cx.observe_window_bounds(window, |this, window, _| {
+        this.skin.apply_chrome(window);
+    })
 }
 
 impl RingView {
@@ -140,7 +181,12 @@ impl RingView {
 
     /// The fixed square panel both placements anchor. It takes the background
     /// click itself so the stock root handler never closes without the exit.
-    pub(super) fn skinned_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn skinned_panel(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        self.skin.apply_chrome(window);
         let now = Instant::now();
         let reduce = cx.reduce_motion();
         self.skin.advance(self.hovered, now, reduce);

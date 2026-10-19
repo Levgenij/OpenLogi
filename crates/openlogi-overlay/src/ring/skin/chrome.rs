@@ -1,6 +1,12 @@
 //! Strip the square DWM and USER32 fill behind the transparent ring HWND, so
 //! only what GPUI paints is visible.
+//!
+//! Lives with the skin rather than at the Win32 placement boundary so the
+//! placement code stays untouched: the skin applies it from its own render
+//! once the window has its final size.
 
+use gpui::Window;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMSBT_NONE, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_COLOR_NONE,
@@ -18,12 +24,26 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 /// the pill slots sit inside that circle.
 ///
 /// Call after the final size: the ellipse region is the window rect, and a
-/// region taken from the 1px bootstrap would stay clipped to a point.
+/// region taken from the 1px bootstrap would stay clipped to a point. Returns
+/// false when the window has no Win32 handle to work on.
+pub(super) fn clear_square_fill(window: &Window) -> bool {
+    // GPUI's inherent `window_handle` is its own handle type; the raw Win32
+    // one comes from the `raw_window_handle` trait, so name the trait.
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return false;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return false;
+    };
+    clear_square_fill_hwnd(handle.hwnd.get() as HWND);
+    true
+}
+
 #[expect(
     unsafe_code,
     reason = "DWM, class style, accent policy, and region calls on the borrowed ring HWND"
 )]
-pub(super) fn clear_square_fill(hwnd: HWND) {
+fn clear_square_fill_hwnd(hwnd: HWND) {
     set_dwm_color(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
     set_dwm_color(hwnd, DWMWA_CAPTION_COLOR, DWMWA_COLOR_NONE);
     set_dwm_color(

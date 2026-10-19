@@ -122,7 +122,7 @@ impl RingView {
             pointer,
             _pointer_changes: pointer_changes,
             _showing: showing,
-            skin: skin::Motion::default(),
+            skin: skin::Motion::new(window, cx),
         }
     }
 
@@ -154,7 +154,7 @@ impl Render for RingView {
                 .absolute()
                 .left(origin.x)
                 .top(origin.y)
-                .child(self.skinned_panel(cx))
+                .child(self.skinned_panel(window, cx))
         });
 
         div()
