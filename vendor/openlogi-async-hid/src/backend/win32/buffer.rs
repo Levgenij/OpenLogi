@@ -108,7 +108,15 @@ impl<T> IoBuffer<T> {
         match result {
             Ok(()) => Ok(Some(bytes_transferred as usize)),
             Err(err) if err.code() == HRESULT::from_win32(ERROR_IO_INCOMPLETE.0) => Ok(None),
-            Err(err) => Err(err.into())
+            Err(err) => {
+                // Anything but "incomplete" is the operation's final status: the
+                // kernel is done with the buffer even though the operation failed.
+                // Leaving `pending` set made the next `start_io` panic with
+                // "I/O operation already pending" (a write into a device that
+                // disconnected across a Windows sleep).
+                self.pending = false;
+                Err(err.into())
+            }
         }
     }
 }
@@ -320,5 +328,53 @@ impl Drop for Overlapped {
     fn drop(&mut self) {
         let inner = unsafe { Box::from_raw(self.inner) };
         unsafe { CloseHandle(inner.hEvent).unwrap_or_else(|err| warn!("Failed to close handle: {err}")) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::STATUS_DEVICE_NOT_CONNECTED;
+
+    use super::*;
+
+    /// A writable buffer over a scratch file opened the way `Device::open`
+    /// opens a HID interface (overlapped).
+    fn scratch_buffer(name: &str) -> (IoBuffer<Writable>, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!("async-hid-{name}-{}", std::process::id()));
+        std::fs::write(&path, []).unwrap();
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let device = Device::open(PCWSTR(wide.as_ptr()), false, true).unwrap();
+        (IoBuffer::new(Arc::new(device), 8).unwrap(), path)
+    }
+
+    /// Mark the buffer's operation as finished with the error a HID write
+    /// reports once its device disconnected.
+    fn fail_pending_write(buffer: &mut IoBuffer<Writable>) {
+        buffer.pending = true;
+        unsafe { (*buffer.overlapped.as_raw_mut()).Internal = STATUS_DEVICE_NOT_CONNECTED.0 as u32 as usize };
+    }
+
+    #[test]
+    fn a_failed_write_is_no_longer_pending() {
+        let (mut buffer, path) = scratch_buffer("failed");
+        fail_pending_write(&mut buffer);
+        assert!(pollster::block_on(buffer.wait_for_write_to_complete()).is_err());
+        assert!(!buffer.pending);
+        drop(buffer);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_write_after_a_failed_write_goes_through() {
+        let (mut buffer, path) = scratch_buffer("after");
+        fail_pending_write(&mut buffer);
+        pollster::block_on(buffer.write(&[0x10, 0xff, 0x00])).unwrap();
+        assert!(!buffer.pending);
+        drop(buffer);
+        assert_eq!(std::fs::read(&path).unwrap(), [0x10, 0xff, 0x00, 0, 0, 0, 0, 0]);
+        std::fs::remove_file(path).unwrap();
     }
 }
