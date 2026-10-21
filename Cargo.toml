@@ -27,6 +27,9 @@ members = [
 # built it alone. Keep that: without this, a virtual workspace defaults to every
 # member, dragging GPUI's Metal shader toolchain into the simplest build there is.
 default-members = ["crates/openlogi"]
+# A vendored dependency patched in below — built as a dependency, not linted or
+# tested as one of ours.
+exclude = ["vendor/openlogi-async-hid"]
 
 [workspace.package]
 version = "0.8.14"
@@ -116,6 +119,14 @@ gpui-component = { git = "https://github.com/AprilNEA/gpui-kit", rev = "1ac69bd5
 gpui-base = { git = "https://github.com/AprilNEA/gpui-kit", rev = "1ac69bd51f744f3664361d9abd609bfc16de489f" }
 gpui-kit-assets = { git = "https://github.com/AprilNEA/gpui-kit", rev = "1ac69bd51f744f3664361d9abd609bfc16de489f" }
 gpui-component-macros = { git = "https://github.com/AprilNEA/gpui-kit", rev = "1ac69bd51f744f3664361d9abd609bfc16de489f" }
+
+# 0.5.3-openlogi.1 with the Win32 I/O buffer fixed to clear its pending flag
+# when an overlapped operation fails: a write that failed on a device gone
+# across a Windows sleep left the flag set, and the next write on the handle
+# panicked with "I/O operation already pending". Remove when a published
+# release carries the fix.
+[patch.crates-io]
+openlogi-async-hid = { path = "vendor/openlogi-async-hid" }
 
 [workspace.lints.rust]
 # Denied workspace-wide, but `deny` (not `forbid`) so a crate that genuinely
