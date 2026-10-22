@@ -1,0 +1,4 @@
+# Third-party code patched in through `[patch.crates-io]` (see the root Cargo.toml).
+# Kept out of the repository-wide text and structural checks (typos, ast-grep):
+# it is spelled and suppressed the way upstream ships it.
+vendor/

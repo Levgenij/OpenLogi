@@ -7,6 +7,8 @@ ignore-hidden = false
 # produces false positives and repeats every source key across all catalogs.
 extend-exclude = [
   ".git",
+  # Third-party code patched in through `[patch.crates-io]`; spelled as upstream spells it.
+  "vendor/",
   "crates/openlogi-ui/locales/*.toml",
   "!crates/openlogi-ui/locales/en.toml",
   "docs/README.*.md",
