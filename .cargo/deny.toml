@@ -62,6 +62,7 @@ unknown-git = "deny"
 # The deliberate direct git deps — everything
 # that appears as `git+…` in Cargo.lock must be listed here.
 allow-git = [
+    "https://github.com/AprilNEA/async-hid",
     "https://github.com/AprilNEA/appicon",
     "https://github.com/AprilNEA/gpui-tcc",
     "https://github.com/longbridge/gpui-kit",
