@@ -23,7 +23,10 @@ upstream code and this folder wins for the fork layer.
    upstream redesigns its ring, Classic follows automatically.
 2. **Fork code lives in fork-only files.** New theme code goes into the files listed under
    "Fork-only files" in [fork-architecture.md](fork-architecture.md). An upstream file may
-   carry only a short hook (a field, a match arm, a call) marked with a `fork:` comment.
+   carry only a short hook (a field, a match arm, a call), and every hook is listed in
+   [fork-architecture.md](fork-architecture.md). The theme branch is also upstream PR
+   #1904, so its code and comments read as OpenLogi's own: no `fork:` markers, no
+   "fork"/"upstream" wording, no links to `.ai/`. Fork-only notes live here.
 3. **Wire and TOML additions are append-only and go last.** Fork fields/variants are
    appended *after* upstream's, so an upstream append conflicts only textually and the
    resolution is always "upstream first, fork second". See the IPC section of
@@ -33,14 +36,16 @@ upstream code and this folder wins for the fork layer.
    `gui-focus-ring-owner` (`focus_ring(pal)`), `gui-press-feedback-owner`.
 5. **`fork/master` is a pure mirror of upstream.** It is only ever fast-forwarded to
    `origin/master`. Fork work lives on the theme branch (see below); never commit fork
-   code to `master`.
+   code to `master`. This `.ai/` folder lives only on `themes`, never on the PR branch.
 
 ## Branches
 
 | Branch | Role |
 |---|---|
 | `master` / `fork/master` | mirror of `origin/master`, fast-forward only |
-| `feat/overlay-ring-skin-v2` (pushed as `fork/feat/overlay-ring-skin`) | **the fork's product branch**: upstream + theme layer |
-| `sync/upstream-YYYY-MM-DD` | short-lived branch where one upstream merge is resolved and verified |
-| `fix/capture-session-panic-recovery`, `fix/windows-debug-main-stack`, … | independent fixes meant for upstream PRs, not part of the theme layer |
-| `feat/ring-skin`, `feat/overlay-ring-skin`, `feat/ring-skin-*`, `local` | superseded experiments; do not build on them |
+| `feat/overlay-ring-skin-v2` (pushed as `fork/feat/overlay-ring-skin`) | **the theme branch**: upstream + theme layer, exactly what upstream PR #1904 shows. Upstream syncs and theme work land here |
+| `themes` (pushed as `fork/themes`) | **the fork's product branch**: the theme branch plus this `.ai/` folder and its `.claude/CLAUDE.md` import. After every theme-branch update: `git switch themes && git merge feat/overlay-ring-skin-v2 && git push fork themes` |
+| `sync/upstream-YYYY-MM-DD` | short-lived branch where one upstream merge is resolved and verified; delete it once landed |
+| `fix/windows-debug-main-stack` | upstream PR #2126 (2 MiB main stack for Windows debug builds), not part of the theme layer |
+| `feat/ring-skin` | the older personal ring skin, without the themes; it alone carries the vendored `openlogi-async-hid` fix for a failed overlapped I/O (`c74b9010`). Do not build themes on it |
+| `archive/*` tags | finished or superseded branches, kept as tags: `archive/fix-capture-session-panic-recovery*` (landed upstream as #1902), `archive/fix-windows-ring-square-fill` (superseded by #1913), `archive/feat-overlay-ring-skin-old`, `archive/feat-ring-skin-*`, `archive/local` |

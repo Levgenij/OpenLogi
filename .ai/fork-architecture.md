@@ -49,7 +49,7 @@ requests, and GPUI's `cx.reduce_motion()` then switches the themes' animations o
 | `crates/openlogi-desktop/src/features/action_ring/themed_preview.rs` | the theme `Select` (`ThemeOption`, `theme_select`, `theme_row`) and the still previews of the four fork themes |
 | `.ai/**` | this documentation |
 
-## Hooks in upstream files (keep each one small and marked `fork:`)
+## Hooks in upstream files (keep each one small)
 
 These are the only places upstream code knows about themes. On every sync, re-check each
 one against the new upstream file.
@@ -61,7 +61,7 @@ one against the new upstream file.
 | `openlogi-core/src/config/per_device.rs` | `Config::set_action_ring_theme` right after `set_action_ring_size` |
 | `openlogi-agent-core/src/action_ring.rs` | `ActionRingSessionSpec::theme` after `size`; copied into the invocation; test spec |
 | `openlogi-agent-core/src/orchestrator.rs` | `theme: ring.theme` after `size: ring.size` |
-| `openlogi-ipc/src/ipc.rs` | `ActionRingInvocation::theme` **last**; the `/// v47 (fork):` history line; `PROTOCOL_VERSION` |
+| `openlogi-ipc/src/ipc.rs` | `ActionRingInvocation::theme` **last**; the `/// v47:` history line; `PROTOCOL_VERSION` |
 | `openlogi-ipc/tests/wire_format.rs` | version pin; invocation golden with the trailing theme byte; `ActionRingTheme` variant goldens |
 | `openlogi-desktop/src/state/action_ring.rs` | `AppState::commit_action_ring_theme` after `commit_action_ring_size` |
 | `openlogi-desktop/src/features/action_ring.rs` | `mod themed_preview;`, the `theme_select` field, `ring_preview` → `themed_preview::ring_preview(theme, …)`, `ring_switches(…, &theme_select, …)` + `theme_row` |
@@ -75,7 +75,7 @@ one against the new upstream file.
 | `openlogi-overlay/Cargo.toml` | `NSWorkspace` feature of `objc2-app-kit` |
 | `.agents/rules/objc-ffi.md` | `platform/motion/macos.rs` in `paths` and in the FFI inventory table |
 | `crates/openlogi-ui/src/lib.rs` | `#[cfg(feature = "gpui")] pub mod ring_style;` |
-| `.claude/CLAUDE.md` | `@../.ai/README.md` import after upstream's `@../AGENTS.md` |
+| `.claude/CLAUDE.md` (`themes` only) | `@../.ai/README.md` import after upstream's `@../AGENTS.md` |
 | `crates/openlogi-ui/locales/*.toml` (all 24) | `theme`, `theme_description`, `theme_classic`, `theme_in_motion`, `theme_obsidian`, `theme_porcelain`, `theme_obsidian_signal` right after upstream's `size_large` in `[action_ring]`, same order in every catalog (`catalog_parity` test) |
 
 ## Behaviour contract of a themed ring
@@ -106,7 +106,7 @@ Read `crates/openlogi-ipc/AGENTS.md` first. Fork-specific policy:
 - `PROTOCOL_VERSION` = **upstream's current value + 1**, always (it is checked
   strict-equal, so a fork build and an upstream build of the same number would disagree
   on the wire without a version error). Keep the fork's history line as a separate
-  `/// vN (fork): …` entry after upstream's last one, and update the pin in
+  `/// vN: …` entry after upstream's last one, and update the pin in
   `wire_format.rs`. When a sync brings a new upstream value, renumber the fork line.
 - Fork GUI/agent/overlay are only compatible with each other; never mix a fork binary with
   an upstream one (the bundle ships all three together, so this only matters for dev runs).

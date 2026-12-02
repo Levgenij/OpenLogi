@@ -47,10 +47,10 @@ Almost every conflict is "both sides appended at the same anchor". The resolutio
 | `ActionRingConfig` / `ActionRingInvocation` / `ActionRingSessionSpec` fields, `Default`, constructors | upstream added a field where the fork's `theme` sits | upstream field, then `theme` (always last) |
 | `ActionRingTheme` enum vs a new upstream enum at the same place | both added a type | upstream type + its `impl` closed, then the fork enum |
 | `per_device.rs` / `state/action_ring.rs` setters | upstream added a setter after `haptics` | keep **both** functions whole (upstream's first). Do not let a 3-way tool keep only the shared body |
-| `ipc.rs` `PROTOCOL_VERSION` | both bumped / documented | upstream's history verbatim, then `/// v{upstream+1} (fork): …`, constant = upstream + 1 |
+| `ipc.rs` `PROTOCOL_VERSION` | both bumped / documented | upstream's history verbatim, then `/// v{upstream+1}: …`, constant = upstream + 1 |
 | `wire_format.rs` | version pin; invocation golden | pin = fork value; golden = upstream's bytes **plus** the theme byte at the end (`…01` for `InMotion`) |
 | `locales/*.toml` (24 files) | both added keys after the same key | upstream keys, then the 7 fork theme keys; identical order in every file |
-| `overlay/src/ring.rs` | upstream reworked the ring | **take upstream's file whole**, then re-apply the hooks listed in [fork-architecture.md](fork-architecture.md#hooks-in-upstream-files-keep-each-one-small-and-marked-fork). Never hand-merge rendering code: Classic must be byte-for-byte upstream |
+| `overlay/src/ring.rs` | upstream reworked the ring | **take upstream's file whole**, then re-apply the hooks listed in [fork-architecture.md](fork-architecture.md#hooks-in-upstream-files-keep-each-one-small). Never hand-merge rendering code: Classic must be byte-for-byte upstream |
 | `desktop/src/features/action_ring.rs` | upstream reworked the editor | same: take upstream's file, re-apply the hooks; the themed preview lives in `themed_preview.rs` |
 | `overlay/src/platform/{placement,windows,windows/native}.rs` | upstream changed what sizes the ring | take upstream, keep its tests verbatim, swap its edge type for `WindowEdge`, re-add the `shrinks` branch and the fork tests at the end |
 
@@ -101,6 +101,8 @@ and between slots, right-click to cancel, toggle the OS reduce-motion setting.
 git commit                           # merge commit: "Merge origin/master into the theme branch"
 git switch feat/overlay-ring-skin-v2 && git merge --ff-only sync/upstream-…
 git push fork feat/overlay-ring-skin-v2:feat/overlay-ring-skin   # fast-forward, no force
+git switch themes && git merge feat/overlay-ring-skin-v2 && git push fork themes
+git branch -d sync/upstream-…
 ```
 
 Append an entry to [sync-log.md](sync-log.md): the upstream commit merged, the

@@ -2,6 +2,25 @@
 
 Newest first. One entry per merge of `origin/master` into the theme branch.
 
+## 2026-12-02 — after the sync (no upstream merge)
+
+PR #1904 review fixes on the theme branch, upstream base still `0cae2818`:
+
+- `218a8bfe` docs: `action_ring.theme` in `docs/CONFIGURATION.md`, themes in `README.md`.
+- `b66e9093` test: `the_preview_follows_the_theme` holds `LOCALE_LOCK`.
+- `197de5ae` fix: card clicks go through `RingView::choose`, which refuses a choice once
+  the exit plays (a second click or a click after a cancel changed the pressed card
+  without sending its command). Test `a_closing_look_refuses_another_choice`.
+- `94f0602c`, `8ee5cbeb` docs: no `fork:` markers or "fork"/"upstream" wording left in
+  the PR's code; the hooks are tracked in [fork-architecture.md](fork-architecture.md).
+- Branches: `.ai/` moved to the new product branch `themes`; finished and superseded
+  branches turned into `archive/*` tags (see [README.md](README.md#branches)).
+
+Follow-up status: `fix/capture-session-panic-recovery` landed upstream as #1902.
+`fix/windows-debug-main-stack` is PR #2126; a tester reports `rust-i18n` 4.2.4 removes
+the cause (upstream is on 4.2.1), so a bump may replace it. CI's `cargo-deny` currently
+fails on a yanked `pin-project-lite` in upstream's lockfile, independent of the fork.
+
 ## 2026-12-02 — `213cd9b6` → `0cae2818` (311 upstream commits)
 
 **Branch:** `sync/upstream-2026-12-02` off `feat/overlay-ring-skin-v2` (`c1955eb3`).
@@ -19,7 +38,7 @@ guards, `openlogi_ui::color::neutral` + `ui-neutral-owner` guard, `color` gated 
 
 - core/agent-core/state/ipc field and setter conflicts: upstream first, `theme` after.
 - `PROTOCOL_VERSION`: upstream 46 (released in `v0.9.1-beta.144`) → fork **47**, with a
-  separate `/// v47 (fork):` line. Invocation golden gained the trailing theme byte
+  separate `/// v47:` line. Invocation golden gained the trailing theme byte
   (`2a0100034375740007010266720201`).
 - 24 locale catalogs: upstream's 5 size keys, then the 7 theme keys.
 - `overlay/src/ring.rs`: took upstream's file whole. The fork's old `ring/classic.rs` (a
