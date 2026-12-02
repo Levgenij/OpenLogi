@@ -15,6 +15,7 @@ upstream code and this folder wins for the fork layer.
 | [fork-architecture.md](fork-architecture.md) | changing anything theme-related, or touching a file the fork hooks into |
 | [upstream-sync.md](upstream-sync.md) | merging `origin/master` into the fork (the step-by-step procedure and conflict playbook) |
 | [sync-log.md](sync-log.md) | before a sync, to see what the previous one decided; append to it after one |
+| `*.local.md` (untracked, may be missing) | always, if present: local notes for this clone, kept out of git by `.git/info/exclude`; never commit them |
 
 ## The five rules
 
@@ -47,5 +48,5 @@ upstream code and this folder wins for the fork layer.
 | `themes` (pushed as `fork/themes`) | **the fork's product branch**: the theme branch plus this `.ai/` folder and its `.claude/CLAUDE.md` import. After every theme-branch update: `git switch themes && git merge feat/overlay-ring-skin-v2 && git push fork themes` |
 | `sync/upstream-YYYY-MM-DD` | short-lived branch where one upstream merge is resolved and verified; delete it once landed |
 | `fix/windows-debug-main-stack` | upstream PR #2126 (2 MiB main stack for Windows debug builds), not part of the theme layer |
-| `feat/ring-skin` | the older personal ring skin, without the themes; it alone carries the vendored `openlogi-async-hid` fix for a failed overlapped I/O (`c74b9010`). Do not build themes on it |
+| `feat/ring-skin` | the older personal ring skin, without the themes; do not build on it |
 | `archive/*` tags | finished or superseded branches, kept as tags: `archive/fix-capture-session-panic-recovery*` (landed upstream as #1902), `archive/fix-windows-ring-square-fill` (superseded by #1913), `archive/feat-overlay-ring-skin-old`, `archive/feat-ring-skin-*`, `archive/local` |

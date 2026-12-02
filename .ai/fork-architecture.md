@@ -75,6 +75,7 @@ one against the new upstream file.
 | `openlogi-overlay/Cargo.toml` | `NSWorkspace` feature of `objc2-app-kit` |
 | `.agents/rules/objc-ffi.md` | `platform/motion/macos.rs` in `paths` and in the FFI inventory table |
 | `crates/openlogi-ui/src/lib.rs` | `#[cfg(feature = "gpui")] pub mod ring_style;` |
+| `Cargo.toml`, `.cargo/deny.toml` (`themes` only) | `async-hid` from `https://github.com/AprilNEA/async-hid` at `644340fa` (the Win32 pending-flag fix, AprilNEA/async-hid#4, not yet on crates.io) instead of the crates.io `=0.5.3-openlogi.1`; that URL in `allow-git`. On a sync, keep this line unless master already locks `0.5.3-openlogi.2` or later |
 | `.claude/CLAUDE.md` (`themes` only) | `@../.ai/README.md` import after upstream's `@../AGENTS.md` |
 | `crates/openlogi-ui/locales/*.toml` (all 24) | `theme`, `theme_description`, `theme_classic`, `theme_in_motion`, `theme_obsidian`, `theme_porcelain`, `theme_obsidian_signal` right after upstream's `size_large` in `[action_ring]`, same order in every catalog (`catalog_parity` test) |
 
